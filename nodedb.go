@@ -11,6 +11,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/cosmos/iavl/cache"
@@ -36,6 +37,9 @@ const (
 	defaultStorageVersionValue = "1.0.0"
 	fastStorageVersionValue    = "1.1.0"
 	fastNodeCacheSize          = 100000
+	// fastIndexDirty marks fast node changes that resetLatestVersion has not published; the batch may flush them early.
+	// A failed SaveVersion leaves the index dirty, and the next successful one publishes it with whatever the failed one flushed.
+	fastIndexDirty int64 = -1
 )
 
 var (
@@ -76,21 +80,24 @@ type nodeDB struct {
 	cancel context.CancelFunc
 	logger Logger
 
-	mtx                 sync.Mutex       // Read/write lock.
-	done                chan struct{}    // Channel to signal that the pruning process is done.
-	db                  dbm.DB           // Persistent node storage.
-	batch               dbm.Batch        // Batched writing buffer.
-	opts                Options          // Options to customize for pruning/writing
-	versionReaders      map[int64]uint32 // Number of active version readers
-	storageVersion      string           // Storage version
-	firstVersion        int64            // First version of nodeDB.
-	latestVersion       int64            // Latest version of nodeDB.
-	pruneVersion        int64            // Version to prune up to.
-	legacyLatestVersion int64            // Latest version of nodeDB in legacy format.
-	nodeCache           cache.Cache      // Cache for nodes in the regular tree that consists of key-value pairs at any version.
-	fastNodeCache       cache.Cache      // Cache for nodes in the fast index that represents only key-value pairs at the latest version.
-	isCommitting        bool             // Flag to indicate that the nodeDB is committing.
-	chCommitting        chan struct{}    // Channel to signal that the committing is done.
+	mtx                      sync.RWMutex     // Read/write lock.
+	done                     chan struct{}    // Channel to signal that the pruning process is done.
+	db                       dbm.DB           // Persistent node storage.
+	batch                    dbm.Batch        // Batched writing buffer.
+	opts                     Options          // Options to customize for pruning/writing
+	versionReaders           map[int64]uint32 // Number of active version readers
+	storageVersion           string           // Storage version
+	firstVersion             int64            // First version of nodeDB.
+	latestVersion            int64            // Latest version of nodeDB.
+	pruneVersion             int64            // Version to prune up to.
+	legacyLatestVersion      int64            // Latest version of nodeDB in legacy format.
+	nodeCache                cache.Cache      // Cache for nodes in the regular tree that consists of key-value pairs at any version.
+	fastNodeCache            cache.Cache      // Cache for nodes in the fast index that represents only key-value pairs at the latest version.
+	pendingFastNodeAdditions []*fastnode.Node // Fast nodes to add to cache after batch commit.
+	pendingFastNodeRemovals  [][]byte         // Fast node keys to remove from cache after batch commit.
+	fastIndexVersion         atomic.Int64     // Version that readers may serve from the fast index, or fastIndexDirty. Written under mtx.
+	isCommitting             bool             // Flag to indicate that the nodeDB is committing.
+	chCommitting             chan struct{}    // Channel to signal that the committing is done.
 }
 
 func newNodeDB(db dbm.DB, cacheSize int, opts Options, lg Logger) *nodeDB {
@@ -195,21 +202,23 @@ func (ndb *nodeDB) GetNode(nk []byte) (*Node, error) {
 	return node, nil
 }
 
-func (ndb *nodeDB) GetFastNode(key []byte) (*fastnode.Node, error) {
+// GetFastNode sets keyMissing when the key has no fast node and the fast index serves version, so the key does not
+// exist at version. Both are read under one lock, so no fast node change can land between them.
+func (ndb *nodeDB) GetFastNode(key []byte, version int64) (fastNode *fastnode.Node, keyMissing bool, err error) {
 	if !ndb.hasUpgradedToFastStorage() {
-		return nil, errors.New("storage version is not fast")
+		return nil, false, errors.New("storage version is not fast")
 	}
 
 	ndb.mtx.Lock()
 	defer ndb.mtx.Unlock()
 
 	if len(key) == 0 {
-		return nil, fmt.Errorf("nodeDB.GetFastNode() requires key, len(key) equals 0")
+		return nil, false, fmt.Errorf("nodeDB.GetFastNode() requires key, len(key) equals 0")
 	}
 
 	if cachedFastNode := ndb.fastNodeCache.Get(key); cachedFastNode != nil {
 		ndb.opts.Stat.IncFastCacheHitCnt()
-		return cachedFastNode.(*fastnode.Node), nil
+		return cachedFastNode.(*fastnode.Node), false, nil
 	}
 
 	ndb.opts.Stat.IncFastCacheMissCnt()
@@ -217,18 +226,18 @@ func (ndb *nodeDB) GetFastNode(key []byte) (*fastnode.Node, error) {
 	// Doesn't exist, load.
 	buf, err := ndb.db.Get(ndb.fastNodeKey(key))
 	if err != nil {
-		return nil, fmt.Errorf("can't get FastNode %X: %w", key, err)
+		return nil, false, fmt.Errorf("can't get FastNode %X: %w", key, err)
 	}
 	if buf == nil {
-		return nil, nil
+		return nil, ndb.fastIndexVersion.Load() == version, nil
 	}
 
-	fastNode, err := fastnode.DeserializeNode(key, buf)
+	fastNode, err = fastnode.DeserializeNode(key, buf)
 	if err != nil {
-		return nil, fmt.Errorf("error reading FastNode. bytes: %x, error: %w", buf, err)
+		return nil, false, fmt.Errorf("error reading FastNode. bytes: %x, error: %w", buf, err)
 	}
 	ndb.fastNodeCache.Add(fastNode)
-	return fastNode, nil
+	return fastNode, false, nil
 }
 
 // SaveNode saves a node to disk.
@@ -293,8 +302,8 @@ func (ndb *nodeDB) UnsetCommitting() {
 
 // IsCommitting returns true if the nodeDB is committing, false otherwise.
 func (ndb *nodeDB) IsCommitting() bool {
-	ndb.mtx.Lock()
-	defer ndb.mtx.Unlock()
+	ndb.mtx.RLock()
+	defer ndb.mtx.RUnlock()
 	return ndb.isCommitting
 }
 
@@ -329,6 +338,8 @@ func (ndb *nodeDB) SetFastStorageVersionToBatch(latestVersion int64) error {
 }
 
 func (ndb *nodeDB) getStorageVersion() string {
+	ndb.mtx.RLock()
+	defer ndb.mtx.RUnlock()
 	return ndb.storageVersion
 }
 
@@ -371,11 +382,14 @@ func (ndb *nodeDB) saveFastNodeUnlocked(node *fastnode.Node, shouldAddToCache bo
 		return fmt.Errorf("error while writing fastnode bytes. Err: %w", err)
 	}
 
+	ndb.fastIndexVersion.Store(fastIndexDirty)
 	if err := ndb.batch.Set(ndb.fastNodeKey(node.GetKey()), buf.Bytes()); err != nil {
 		return fmt.Errorf("error while writing key/val to nodedb batch. Err: %w", err)
 	}
 	if shouldAddToCache {
-		ndb.fastNodeCache.Add(node)
+		// defer adding the node to the cache until after commit, to ensure
+		// that we do not have a period where the tree and the cache differ
+		ndb.pendingFastNodeAdditions = append(ndb.pendingFastNodeAdditions, node)
 	}
 	return nil
 }
@@ -416,35 +430,80 @@ func (ndb *nodeDB) saveNodeFromPruning(node *Node) error {
 	return ndb.batch.Set(ndb.nodeKey(node.GetKey()), buf.Bytes())
 }
 
-// deleteVersion deletes a tree version from disk.
-// deletes orphans
-func (ndb *nodeDB) deleteVersion(version int64) error {
+// rootkey cache of two elements, attempting to mimic a direct-mapped cache.
+type rootkeyCache struct {
+	// initial value is set to {-1, -1}, which is an invalid version for a getrootkey call.
+	versions [2]int64
+	rootKeys [2][]byte
+	next     int
+}
+
+func (rkc *rootkeyCache) getRootKey(ndb *nodeDB, version int64) ([]byte, error) {
+	// Check both cache entries
+	for i := 0; i < 2; i++ {
+		if rkc.versions[i] == version {
+			return rkc.rootKeys[i], nil
+		}
+	}
+
 	rootKey, err := ndb.GetRoot(version)
 	if err != nil {
+		return nil, err
+	}
+	rkc.setRootKey(version, rootKey)
+	return rootKey, nil
+}
+
+func (rkc *rootkeyCache) setRootKey(version int64, rootKey []byte) {
+	// Store in next available slot, cycling between 0 and 1
+	rkc.versions[rkc.next] = version
+	rkc.rootKeys[rkc.next] = rootKey
+	rkc.next = (rkc.next + 1) % 2
+}
+
+func newRootkeyCache() *rootkeyCache {
+	return &rootkeyCache{
+		versions: [2]int64{-1, -1},
+		rootKeys: [2][]byte{},
+		next:     0,
+	}
+}
+
+// deleteVersion deletes a tree version from disk.
+// deletes orphans
+func (ndb *nodeDB) deleteVersion(version int64, cache *rootkeyCache) error {
+	rootKey, err := cache.getRootKey(ndb, version)
+	if err != nil && !errors.Is(err, ErrVersionDoesNotExist) {
 		return err
 	}
 
-	if err := ndb.traverseOrphans(version, version+1, func(orphan *Node) error {
-		if orphan.nodeKey.nonce == 0 && !orphan.isLegacy {
-			// if the orphan is a reformatted root, it can be a legacy root
-			// so it should be removed from the pruning process.
-			if err := ndb.deleteFromPruning(ndb.legacyNodeKey(orphan.hash)); err != nil {
-				return err
+	if errors.Is(err, ErrVersionDoesNotExist) {
+		ndb.logger.Error("Error while pruning, moving on the the next version in the store", "version missing", version, "next version", version+1, "err", err)
+	}
+
+	if rootKey != nil {
+		if err := ndb.traverseOrphansWithRootkeyCache(cache, version, version+1, func(orphan *Node) error {
+			if orphan.nodeKey.nonce == 0 && !orphan.isLegacy {
+				// if the orphan is a reformatted root, it can be a legacy root
+				// so it should be removed from the pruning process.
+				if err := ndb.deleteFromPruning(ndb.legacyNodeKey(orphan.hash)); err != nil {
+					return err
+				}
 			}
+			if orphan.nodeKey.nonce == 1 && orphan.nodeKey.version < version {
+				// if the orphan is referred to the previous root, it should be reformatted
+				// to (version, 0), because the root (version, 1) should be removed but not
+				// applied now due to the batch writing.
+				orphan.nodeKey.nonce = 0
+			}
+			nk := orphan.GetKey()
+			if orphan.isLegacy {
+				return ndb.deleteFromPruning(ndb.legacyNodeKey(nk))
+			}
+			return ndb.deleteFromPruning(ndb.nodeKey(nk))
+		}); err != nil && !errors.Is(err, ErrVersionDoesNotExist) {
+			return err
 		}
-		if orphan.nodeKey.nonce == 1 && orphan.nodeKey.version < version {
-			// if the orphan is referred to the previous root, it should be reformatted
-			// to (version, 0), because the root (version, 1) should be removed but not
-			// applied now due to the batch writing.
-			orphan.nodeKey.nonce = 0
-		}
-		nk := orphan.GetKey()
-		if orphan.isLegacy {
-			return ndb.deleteFromPruning(ndb.legacyNodeKey(nk))
-		}
-		return ndb.deleteFromPruning(ndb.nodeKey(nk))
-	}); err != nil {
-		return err
 	}
 
 	literalRootKey := GetRootKey(version)
@@ -457,8 +516,8 @@ func (ndb *nodeDB) deleteVersion(version int64) error {
 	}
 
 	// check if the version is referred by the next version
-	nextRootKey, err := ndb.GetRoot(version + 1)
-	if err != nil {
+	nextRootKey, err := cache.getRootKey(ndb, version+1)
+	if err != nil && !errors.Is(err, ErrVersionDoesNotExist) {
 		return err
 	}
 	if bytes.Equal(literalRootKey, nextRootKey) {
@@ -528,7 +587,7 @@ func (ndb *nodeDB) deleteLegacyVersions(legacyLatestVersion int64) error {
 		return err
 	}
 	// Delete all legacy roots
-	if err := ndb.traversePrefix(legacyRootKeyFormat.Key(), func(key, value []byte) error {
+	if err := ndb.traversePrefix(legacyRootKeyFormat.Key(), func(key, _ []byte) error {
 		return ndb.deleteFromPruning(key)
 	}); err != nil {
 		return err
@@ -582,10 +641,9 @@ func (ndb *nodeDB) DeleteVersionsFrom(fromVersion int64) error {
 	}
 
 	// Delete the nodes for new format
-	err = ndb.traverseRange(nodeKeyPrefixFormat.KeyInt64(fromVersion), nodeKeyPrefixFormat.KeyInt64(latest+1), func(k, v []byte) error {
+	err = ndb.traverseRange(nodeKeyPrefixFormat.KeyInt64(fromVersion), nodeKeyPrefixFormat.KeyInt64(latest+1), func(k, _ []byte) error {
 		return ndb.batch.Delete(k)
 	})
-
 	if err != nil {
 		return err
 	}
@@ -602,7 +660,7 @@ func (ndb *nodeDB) startPruning() {
 	for {
 		select {
 		case <-ndb.ctx.Done():
-			ndb.done <- struct{}{}
+			close(ndb.done)
 			return
 		default:
 			ndb.mtx.Lock()
@@ -681,13 +739,22 @@ func (ndb *nodeDB) deleteVersionsTo(toVersion int64) error {
 		if err := ndb.deleteLegacyVersions(legacyLatestVersion); err != nil {
 			ndb.logger.Error("Error deleting legacy versions", "err", err)
 		}
-		first = legacyLatestVersion + 1
+		// NOTE: When pruning is broken for legacy versions we need to find the
+		// latest non legacy version in the store
+		// TODO: Make sure legacy pruning works as expected and does not fail
+		firstNonLegacyVersion, err := ndb.getFirstNonLegacyVersion()
+		if err != nil {
+			return err
+		}
+		first = firstNonLegacyVersion
+
 		// reset the legacy latest version forcibly to avoid multiple calls
 		ndb.resetLegacyLatestVersion(-1)
 	}
 
+	rootkeyCache := newRootkeyCache()
 	for version := first; version <= toVersion; version++ {
-		if err := ndb.deleteVersion(version); err != nil {
+		if err := ndb.deleteVersion(version, rootkeyCache); err != nil {
 			return err
 		}
 		ndb.resetFirstVersion(version + 1)
@@ -699,10 +766,13 @@ func (ndb *nodeDB) deleteVersionsTo(toVersion int64) error {
 func (ndb *nodeDB) DeleteFastNode(key []byte) error {
 	ndb.mtx.Lock()
 	defer ndb.mtx.Unlock()
+	ndb.fastIndexVersion.Store(fastIndexDirty)
 	if err := ndb.batch.Delete(ndb.fastNodeKey(key)); err != nil {
 		return err
 	}
-	ndb.fastNodeCache.Remove(key)
+	// defer removing the node from the cache until after commit, to ensure
+	// that we do not have a period where the tree and the cache differ
+	ndb.pendingFastNodeRemovals = append(ndb.pendingFastNodeRemovals, key)
 	return nil
 }
 
@@ -720,6 +790,35 @@ func (ndb *nodeDB) legacyNodeKey(nk []byte) []byte {
 
 func (ndb *nodeDB) legacyRootKey(version int64) []byte {
 	return legacyRootKeyFormat.Key(version)
+}
+
+// getFirstNonLegacyVersion binary searches the store for the first non-legacy version
+func (ndb *nodeDB) getFirstNonLegacyVersion() (int64, error) {
+	ndb.mtx.Lock()
+	firstVersion := ndb.firstVersion
+	ndb.mtx.Unlock()
+
+	// Find the first version
+	latestVersion, err := ndb.getLatestVersion()
+	if err != nil {
+		return 0, err
+	}
+	for firstVersion < latestVersion {
+		version := (latestVersion + firstVersion) >> 1
+		has, err := ndb.hasVersion(version)
+		if err != nil {
+			return 0, err
+		}
+		if has {
+			latestVersion = version
+		} else {
+			firstVersion = version + 1
+		}
+	}
+
+	ndb.resetFirstVersion(latestVersion)
+
+	return latestVersion, nil
 }
 
 func (ndb *nodeDB) getFirstVersion() (int64, error) {
@@ -815,9 +914,9 @@ func (ndb *nodeDB) resetLegacyLatestVersion(version int64) {
 }
 
 func (ndb *nodeDB) getLatestVersion() (int64, error) {
-	ndb.mtx.Lock()
+	ndb.mtx.RLock()
 	latestVersion := ndb.latestVersion
-	ndb.mtx.Unlock()
+	ndb.mtx.RUnlock()
 
 	if latestVersion > 0 {
 		return latestVersion, nil
@@ -837,7 +936,7 @@ func (ndb *nodeDB) getLatestVersion() (int64, error) {
 		var nk []byte
 		nodeKeyFormat.Scan(k, &nk)
 		latestVersion = GetNodeKey(nk).version
-		ndb.resetLatestVersion(latestVersion)
+		ndb.setLoadedLatestVersion(latestVersion)
 		return latestVersion, nil
 	}
 
@@ -851,17 +950,36 @@ func (ndb *nodeDB) getLatestVersion() (int64, error) {
 		return 0, err
 	}
 	if latestVersion > 0 {
-		ndb.resetLatestVersion(latestVersion)
+		ndb.setLoadedLatestVersion(latestVersion)
 		return latestVersion, nil
 	}
 
 	return 0, nil
 }
 
+// fastIndexAtVersion must run after the fast iterator it guards is open, because fast nodes are not versioned.
+// It takes no lock: an open DB iterator blocks a MemDB commit.
+func (ndb *nodeDB) fastIndexAtVersion(version int64) bool {
+	return ndb.fastIndexVersion.Load() == version
+}
+
+// setLoadedLatestVersion sets the latest version found in the DB. A dirty fast index stays dirty,
+// because that version may still be being saved.
+func (ndb *nodeDB) setLoadedLatestVersion(version int64) {
+	ndb.mtx.Lock()
+	defer ndb.mtx.Unlock()
+	ndb.latestVersion = version
+	if ndb.fastIndexVersion.Load() != fastIndexDirty {
+		ndb.fastIndexVersion.Store(version)
+	}
+}
+
+// resetLatestVersion also publishes version as the one readers may serve from the fast index.
 func (ndb *nodeDB) resetLatestVersion(version int64) {
 	ndb.mtx.Lock()
 	defer ndb.mtx.Unlock()
 	ndb.latestVersion = version
+	ndb.fastIndexVersion.Store(version)
 }
 
 // hasVersion checks if the given version exists.
@@ -1027,7 +1145,8 @@ func (ndb *nodeDB) getFastIterator(start, end []byte, ascending bool) (dbm.Itera
 	return ndb.db.ReverseIterator(startFormatted, endFormatted)
 }
 
-// Write to disk.
+// Write to disk. A dirty fast index stays dirty, because the batch may hold fast nodes of a version
+// that is still being saved; resetLatestVersion publishes it.
 func (ndb *nodeDB) Commit() error {
 	ndb.mtx.Lock()
 	defer ndb.mtx.Unlock()
@@ -1041,6 +1160,15 @@ func (ndb *nodeDB) Commit() error {
 	if err != nil {
 		return fmt.Errorf("failed to write batch, %w", err)
 	}
+
+	for _, node := range ndb.pendingFastNodeAdditions {
+		ndb.fastNodeCache.Add(node)
+	}
+	ndb.pendingFastNodeAdditions = nil
+	for _, key := range ndb.pendingFastNodeRemovals {
+		ndb.fastNodeCache.Remove(key)
+	}
+	ndb.pendingFastNodeRemovals = nil
 
 	return nil
 }
@@ -1072,7 +1200,12 @@ func isReferenceRoot(bz []byte) (bool, int) {
 // traverseOrphans traverses orphans which removed by the updates of the curVersion in the prevVersion.
 // NOTE: it is used for both legacy and new nodes.
 func (ndb *nodeDB) traverseOrphans(prevVersion, curVersion int64, fn func(*Node) error) error {
-	curKey, err := ndb.GetRoot(curVersion)
+	cache := newRootkeyCache()
+	return ndb.traverseOrphansWithRootkeyCache(cache, prevVersion, curVersion, fn)
+}
+
+func (ndb *nodeDB) traverseOrphansWithRootkeyCache(cache *rootkeyCache, prevVersion, curVersion int64, fn func(*Node) error) error {
+	curKey, err := cache.getRootKey(ndb, curVersion)
 	if err != nil {
 		return err
 	}
@@ -1082,7 +1215,7 @@ func (ndb *nodeDB) traverseOrphans(prevVersion, curVersion int64, fn func(*Node)
 		return err
 	}
 
-	prevKey, err := ndb.GetRoot(prevVersion)
+	prevKey, err := cache.getRootKey(ndb, prevVersion)
 	if err != nil {
 		return err
 	}
@@ -1121,13 +1254,14 @@ func (ndb *nodeDB) traverseOrphans(prevVersion, curVersion int64, fn func(*Node)
 
 // Close the nodeDB.
 func (ndb *nodeDB) Close() error {
-	ndb.mtx.Lock()
-	defer ndb.mtx.Unlock()
-
 	ndb.cancel()
+
 	if ndb.opts.AsyncPruning {
 		<-ndb.done // wait for the pruning process to finish
 	}
+
+	ndb.mtx.Lock()
+	defer ndb.mtx.Unlock()
 
 	if ndb.batch != nil {
 		if err := ndb.batch.Close(); err != nil {
@@ -1213,7 +1347,7 @@ func (ndb *nodeDB) orphans() ([][]byte, error) {
 
 func (ndb *nodeDB) size() int {
 	size := 0
-	err := ndb.traverse(func(k, v []byte) error {
+	err := ndb.traverse(func(_, _ []byte) error {
 		size++
 		return nil
 	})
@@ -1333,7 +1467,6 @@ func (ndb *nodeDB) String() (string, error) {
 		index++
 		return nil
 	})
-
 	if err != nil {
 		return "", err
 	}
