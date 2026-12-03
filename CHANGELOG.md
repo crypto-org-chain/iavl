@@ -1,15 +1,72 @@
 # Changelog
 
+## 1.2.9, November 13, 2026
+
+### Bug Fixes 
+
+- [#1153](https://github.com/cosmos/iavl/pull/1153) Improve `Importer` validation and validate bounds in `CompressImporter` and `deltaDecoder`.
+
+### Dependencies
+
+- [#1168](https://github.com/cosmos/iavl/pull/1168) Bump `golang.org/x/crypto` to v0.59.0, `golang.org/x/sys` to v0.50.0 and `google.golang.org/protobuf` to v1.36.12. Go 1.26 is now required.
+
+## 1.2.8, April 6, 2026
+
+### Bug Fixes 
+
+- [#1151](https://github.com/cosmos/iavl/pull/1151) Revert adding open telemetry metric support.
+
+## 1.2.7, April 6, 2026
+
+### Bug Fixes
+
+- [#1142](https://github.com/cosmos/iavl/pull/1142) Fix race between updating fast node cache and db commit in `NodeDB`.
+
+### Improvements
+
+- [#1134](https://github.com/cosmos/iavl/pull/1134) Add open telemetry metric support.
+
+## 1.2.6, March 27, 2025
+
+### Bug Fixes 
+
+- [#1067](https://github.com/cosmos/iavl/pull/1067) Fix get latest version in store after legacy pruning fails.
+
+## 1.2.5, March 26, 2025
+
+### Bug Fixes
+
+- [#983](https://github.com/cosmos/iavl/pull/983) Wait for previous batch before writing batch on `importer.Commit`.
+- [#1063](https://github.com/cosmos/iavl/pull/1065) Continue pruning if version is not found.
+
+### Improvements
+
+- [#1029](https://github.com/cosmos/iavl/pull/1029) Improve `RootKey` cache in pruning, reducing `RootKey` fetches.
+
+## 1.2.4 December 27, 2024
+
+- [#1026](https://github.com/cosmos/iavl/pull/1026)  Remove duplicated rootkey fetch when pruning
+
+## v1.2.3, December 16, 2024
+
+### Bug Fixes
+
+- [#1018](https://github.com/cosmos/iavl/pull/1018) Cache first version for legacy versions, fix performance regression after upgrade.
+
+## v1.2.2 November 26, 2024
 
 ### Bug Fixes
 
 - [#1007](https://github.com/cosmos/iavl/pull/1007) Add the extra check for the reformatted root node in `GetNode`
+
+## v1.2.1 July 31, 2024
 
 ### Improvements
 
 - [#961](https://github.com/cosmos/iavl/pull/961) Add new `GetLatestVersion` API to get the latest version.
 - [#965](https://github.com/cosmos/iavl/pull/965) Use expected interface for expected IAVL `Logger`.
 - [#970](https://github.com/cosmos/iavl/pull/970) Close the pruning process when the nodeDB is closed.
+- [#980](https://github.com/cosmos/iavl/pull/980) Use the `sdk/core/store.KVStoreWithBatch` interface instead of `iavl/db.DB` interface
 - [#1018](https://github.com/cosmos/iavl/pull/1018) Cache first version for legacy versions, fix performance regression after upgrade.
 
 ## v1.2.0 May 13, 2024
