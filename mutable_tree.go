@@ -207,19 +207,10 @@ func (tree *MutableTree) Iterate(fn func(key []byte, value []byte) bool) (stoppe
 		return false, nil
 	}
 
-	if tree.skipFastStorageUpgrade {
-		return tree.ImmutableTree.Iterate(fn)
-	}
-
-	isFastCacheEnabled, err := tree.IsFastCacheEnabled()
+	itr, err := tree.Iterator(nil, nil, true)
 	if err != nil {
 		return false, err
 	}
-	if !isFastCacheEnabled {
-		return tree.ImmutableTree.Iterate(fn)
-	}
-
-	itr := NewUnsavedFastIterator(nil, nil, true, tree.ndb, tree.unsavedFastNodeAdditions, tree.unsavedFastNodeRemovals)
 	defer itr.Close()
 	for ; itr.Valid(); itr.Next() {
 		if fn(itr.Key(), itr.Value()) {
@@ -239,7 +230,9 @@ func (tree *MutableTree) Iterator(start, end []byte, ascending bool) (dbm.Iterat
 		}
 
 		if isFastCacheEnabled {
-			return NewUnsavedFastIterator(start, end, ascending, tree.ndb, tree.unsavedFastNodeAdditions, tree.unsavedFastNodeRemovals), nil
+			fastItr := NewUnsavedFastIterator(start, end, ascending, tree.ndb, tree.unsavedFastNodeAdditions, tree.unsavedFastNodeRemovals)
+			// A failed SaveVersion leaves its flushed fast nodes in the DB, and Rollback does not undo them.
+			return tree.fastOrTreeIterator(fastItr, start, end, ascending)
 		}
 	}
 
@@ -587,14 +580,32 @@ func (tree *MutableTree) enableFastStorageAndCommitIfNotEnabled() (bool, error) 
 }
 
 func (tree *MutableTree) enableFastStorageAndCommit() error {
-	var err error
+	latestVersion, err := tree.ndb.getLatestVersion()
+	if err != nil {
+		return err
+	}
 
-	itr := NewIterator(nil, nil, true, tree.ImmutableTree)
+	// The fast index serves the latest version only, and LoadVersion of an older version leaves the tree at that older one.
+	// A SaveVersion that crashed can leave a latest version without a root, so the newest version that has one is read.
+	indexSource := tree.ImmutableTree
+	for version := latestVersion; version > tree.version; version-- {
+		immutable, err := tree.GetImmutable(version)
+		if errors.Is(err, ErrVersionDoesNotExist) {
+			continue
+		}
+		if err != nil {
+			return err
+		}
+		indexSource = immutable
+		break
+	}
+
+	itr := NewIterator(nil, nil, true, indexSource)
 	defer itr.Close()
 	var upgradedFastNodes uint64
 	for ; itr.Valid(); itr.Next() {
 		upgradedFastNodes++
-		if err = tree.ndb.SaveFastNodeNoCache(fastnode.NewNode(itr.Key(), itr.Value(), tree.version)); err != nil {
+		if err = tree.ndb.SaveFastNodeNoCache(fastnode.NewNode(itr.Key(), itr.Value(), indexSource.version)); err != nil {
 			return err
 		}
 	}
@@ -603,16 +614,16 @@ func (tree *MutableTree) enableFastStorageAndCommit() error {
 		return err
 	}
 
-	latestVersion, err := tree.ndb.getLatestVersion()
-	if err != nil {
-		return err
-	}
-
 	if err = tree.ndb.SetFastStorageVersionToBatch(latestVersion); err != nil {
 		return err
 	}
 
-	return tree.ndb.Commit()
+	if err = tree.ndb.Commit(); err != nil {
+		return err
+	}
+	// The rebuild left the fast index dirty, and nothing else publishes it until the next SaveVersion.
+	tree.ndb.resetLatestVersion(latestVersion)
+	return nil
 }
 
 // GetImmutable loads an ImmutableTree at a given version for querying. The returned tree is
@@ -668,8 +679,8 @@ func (tree *MutableTree) GetVersioned(key []byte, version int64) ([]byte, error)
 			}
 
 			if isFastCacheEnabled {
-				fastNode, _ := tree.ndb.GetFastNode(key)
-				if fastNode == nil && version == tree.ndb.getCachedLatestVersion() {
+				fastNode, keyMissing, _ := tree.ndb.GetFastNode(key, version)
+				if keyMissing {
 					return nil, nil
 				}
 
