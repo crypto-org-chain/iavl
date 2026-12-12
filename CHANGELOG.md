@@ -4,6 +4,7 @@
 
 ### Bug Fixes
 
+- [#8](https://github.com/crypto-org-chain/iavl/pull/8) Stop `Node.clone` writing to the saved node.
 - [#1174](https://github.com/cosmos/iavl/pull/1174) Rebuild the fast index from the latest version when an older version is loaded.
 - [#1172](https://github.com/cosmos/iavl/pull/1172) Stop readers of the latest version from seeing the next version's fast nodes during `SaveVersion`.
 
