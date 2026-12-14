@@ -9,10 +9,10 @@ The MutableTree stores the last saved ImmutableTree and the current working tree
 ```golang
 // MutableTree is a persistent tree which keeps track of versions.
 type MutableTree struct {
-	*ImmutableTree                                         // The current, working tree.
-	lastSaved                atomic.Pointer[ImmutableTree] // The most recently saved tree.
-	unsavedFastNodeAdditions map[string]*fastnode.Node     // FastNodes that have not yet been saved to disk
-	unsavedFastNodeRemovals  map[string]interface{}        // FastNodes that have not yet been removed from disk
+	*ImmutableTree                                      // The current, working tree.
+	saved                    atomic.Pointer[savedTrees] // The last two saved trees.
+	unsavedFastNodeAdditions map[string]*fastnode.Node  // FastNodes that have not yet been saved to disk
+	unsavedFastNodeRemovals  map[string]interface{}     // FastNodes that have not yet been removed from disk
 	ndb                      *nodeDB
 	skipFastStorageUpgrade   bool // If true, the tree will work like no fast storage and always not upgrade fast storage
 
@@ -343,7 +343,7 @@ If the root is not empty. Then `SaveVersion` will iterate the tree and save new 
 
 Fast nodes are not versioned, and the batch may flush them to the database before the commit. So from the first fast node change of the new version until `SaveVersion` moves the latest version, an iterator or a missed `Get` on the previous version reads the tree instead of the fast index. After a failed `SaveVersion`, they read the tree until the next `SaveVersion` succeeds.
 
-`tree.version` gets incremented and it will publish a clone of the current working tree as `lastSaved`, to allow for future updates on the next working tree.
+`tree.version` gets incremented and it will publish the saved tree for readers and keep a clone of it as the working tree, to allow for future updates on the next working tree.
 
 Lastly, it returns the tree's hash, the latest version, and nil for error.
 
