@@ -31,17 +31,28 @@ type NodeKey struct {
 	nonce   uint32
 }
 
+const nodeKeySize = 12
+
 // GetKey returns a byte slice of the NodeKey.
 func (nk *NodeKey) GetKey() []byte {
-	b := make([]byte, 12)
+	b := make([]byte, nodeKeySize)
+	nk.writeKey(b)
+	return b
+}
+
+func (nk *NodeKey) writeKey(b []byte) {
 	binary.BigEndian.PutUint64(b, uint64(nk.version)) // nolint:gosec // false positive
 	binary.BigEndian.PutUint32(b[8:], nk.nonce)
-	return b
 }
 
 // GetNodeKey returns a NodeKey from a byte slice.
 func GetNodeKey(key []byte) *NodeKey {
-	return &NodeKey{
+	nk := decodeNodeKey(key)
+	return &nk
+}
+
+func decodeNodeKey(key []byte) NodeKey {
+	return NodeKey{
 		version: int64(binary.BigEndian.Uint64(key)), // nolint:gosec // false positive
 		nonce:   binary.BigEndian.Uint32(key[8:]),
 	}
@@ -49,10 +60,7 @@ func GetNodeKey(key []byte) *NodeKey {
 
 // GetRootKey returns a byte slice of the root node key for the given version.
 func GetRootKey(version int64) []byte {
-	b := make([]byte, 12)
-	binary.BigEndian.PutUint64(b, uint64(version)) // nolint:gosec // false positive
-	binary.BigEndian.PutUint32(b[8:], 1)
-	return b
+	return (&NodeKey{version: version, nonce: 1}).GetKey()
 }
 
 // Node represents a node in a Tree.
@@ -119,12 +127,16 @@ func MakeNode(nk, buf []byte) (*Node, error) {
 	}
 	buf = buf[n:]
 
-	node := &Node{
-		subtreeHeight: height8,
-		size:          size,
-		nodeKey:       GetNodeKey(nk),
-		key:           key,
+	// One allocation holds the node and its key, since both live exactly as long as each other.
+	alloc := &struct {
+		node Node
+		nk   NodeKey
+	}{
+		node: Node{subtreeHeight: height8, size: size, key: key},
+		nk:   decodeNodeKey(nk),
 	}
+	node := &alloc.node
+	node.nodeKey = &alloc.nk
 
 	// Read node body.
 	if node.isLeaf() {
@@ -151,60 +163,40 @@ func MakeNode(nk, buf []byte) (*Node, error) {
 			return nil, errors.New("invalid mode")
 		}
 
-		if mode&ModeLegacyLeftNode != 0 { // legacy leftNodeKey
-			node.leftNodeKey, n, err = encoding.DecodeBytes(buf)
-			if err != nil {
-				return nil, fmt.Errorf("decoding legacy node.leftNodeKey, %w", err)
-			}
-			buf = buf[n:]
-		} else {
-			var (
-				leftNodeKey NodeKey
-				nonce       int64
-			)
-			leftNodeKey.version, n, err = encoding.DecodeVarint(buf)
-			if err != nil {
-				return nil, fmt.Errorf("decoding node.leftNodeKey.version, %w", err)
-			}
-			buf = buf[n:]
-			nonce, n, err = encoding.DecodeVarint(buf)
-			if err != nil {
-				return nil, fmt.Errorf("decoding node.leftNodeKey.nonce, %w", err)
-			}
-			buf = buf[n:]
-			leftNodeKey.nonce = uint32(nonce) // nolint:gosec // false positive
-			if nonce != int64(leftNodeKey.nonce) {
-				return nil, errors.New("invalid leftNodeKey.nonce, out of int32 range")
-			}
-			node.leftNodeKey = leftNodeKey.GetKey()
+		// Both child keys share one buffer; the left is capped so an append to it cannot overwrite the right.
+		childKeys := make([]byte, 2*nodeKeySize)
+		node.leftNodeKey, n, err = decodeChildKey(buf, childKeys[:nodeKeySize:nodeKeySize], mode&ModeLegacyLeftNode != 0)
+		if err != nil {
+			return nil, fmt.Errorf("decoding node.leftNodeKey, %w", err)
 		}
-		if mode&ModeLegacyRightNode != 0 { // legacy rightNodeKey
-			node.rightNodeKey, _, err = encoding.DecodeBytes(buf)
-			if err != nil {
-				return nil, fmt.Errorf("decoding legacy node.rightNodeKey, %w", err)
-			}
-		} else {
-			var (
-				rightNodeKey NodeKey
-				nonce        int64
-			)
-			rightNodeKey.version, n, err = encoding.DecodeVarint(buf)
-			if err != nil {
-				return nil, fmt.Errorf("decoding node.rightNodeKey.version, %w", err)
-			}
-			buf = buf[n:]
-			nonce, _, err = encoding.DecodeVarint(buf)
-			if err != nil {
-				return nil, fmt.Errorf("decoding node.rightNodeKey.nonce, %w", err)
-			}
-			rightNodeKey.nonce = uint32(nonce) // nolint:gosec // false positive
-			if nonce != int64(rightNodeKey.nonce) {
-				return nil, errors.New("invalid rightNodeKey.nonce, out of int32 range")
-			}
-			node.rightNodeKey = rightNodeKey.GetKey()
+		buf = buf[n:]
+		node.rightNodeKey, _, err = decodeChildKey(buf, childKeys[nodeKeySize:], mode&ModeLegacyRightNode != 0)
+		if err != nil {
+			return nil, fmt.Errorf("decoding node.rightNodeKey, %w", err)
 		}
 	}
 	return node, nil
+}
+
+// decodeChildKey returns the child's key and the bytes read from buf. A legacy key aliases buf; a new-format key is written to dst.
+func decodeChildKey(buf, dst []byte, legacy bool) ([]byte, int, error) {
+	if legacy {
+		return encoding.DecodeBytes(buf)
+	}
+	version, n, err := encoding.DecodeVarint(buf)
+	if err != nil {
+		return nil, 0, fmt.Errorf("decoding version, %w", err)
+	}
+	nonce, m, err := encoding.DecodeVarint(buf[n:])
+	if err != nil {
+		return nil, 0, fmt.Errorf("decoding nonce, %w", err)
+	}
+	nk := NodeKey{version: version, nonce: uint32(nonce)} // nolint:gosec // range checked below
+	if nonce != int64(nk.nonce) {
+		return nil, 0, errors.New("invalid nonce, out of uint32 range")
+	}
+	nk.writeKey(dst)
+	return dst, n + m, nil
 }
 
 // MakeLegacyNode constructs a legacy *Node from an encoded byte slice.

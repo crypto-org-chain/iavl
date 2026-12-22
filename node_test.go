@@ -10,6 +10,7 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
+	"github.com/cosmos/iavl/internal/encoding"
 	iavlrand "github.com/cosmos/iavl/internal/rand"
 )
 
@@ -109,6 +110,58 @@ func TestNode_encode_decode(t *testing.T) {
 				tc.node.value = []byte{}
 			}
 			require.Equal(t, tc.node, node)
+
+			if len(node.leftNodeKey) == nodeKeySize && len(node.rightNodeKey) == nodeKeySize {
+				right := bytes.Clone(node.rightNodeKey)
+				_ = append(node.leftNodeKey, 0xff)
+				require.Equal(t, right, node.rightNodeKey, "appending to the left child key must not overwrite the right")
+			}
+		})
+	}
+}
+
+func TestMakeNode_childKeys(t *testing.T) {
+	legacy := bytes.Repeat([]byte{0xcd}, 32)
+	left, right := GetRootKey(7), GetRootKey(8)
+	header := []byte{2, 4, 1, 'k', 1, 'h'}
+	encode := func(mode int64, children ...any) []byte {
+		buf := bytes.NewBuffer(bytes.Clone(header))
+		require.NoError(t, encoding.EncodeVarint(buf, mode))
+		for _, c := range children {
+			switch c := c.(type) {
+			case int64:
+				require.NoError(t, encoding.EncodeVarint(buf, c))
+			case []byte:
+				require.NoError(t, encoding.EncodeBytes(buf, c))
+			}
+		}
+		return buf.Bytes()
+	}
+	testCases := []struct {
+		name              string
+		buf               []byte
+		expLeft, expRight []byte
+		expErr            string
+	}{
+		{"both new", encode(0, int64(7), int64(1), int64(8), int64(1)), left, right, ""},
+		{"legacy left", encode(ModeLegacyLeftNode, legacy, int64(8), int64(1)), legacy, right, ""},
+		{"legacy right", encode(ModeLegacyRightNode, int64(7), int64(1), legacy), left, legacy, ""},
+		{"both legacy", encode(ModeLegacyLeftNode|ModeLegacyRightNode, legacy, legacy), legacy, legacy, ""},
+		{"left nonce out of range", encode(0, int64(7), int64(1)<<32, int64(8), int64(1)), nil, nil, "node.leftNodeKey, invalid nonce"},
+		{"right nonce negative", encode(0, int64(7), int64(1), int64(8), int64(-1)), nil, nil, "node.rightNodeKey, invalid nonce"},
+		{"right missing", encode(0, int64(7), int64(1)), nil, nil, "node.rightNodeKey, decoding version"},
+		{"right nonce missing", encode(0, int64(7), int64(1), int64(8)), nil, nil, "node.rightNodeKey, decoding nonce"},
+	}
+	for _, tc := range testCases {
+		t.Run(tc.name, func(t *testing.T) {
+			node, err := MakeNode(GetRootKey(9), tc.buf)
+			if tc.expErr != "" {
+				require.ErrorContains(t, err, tc.expErr)
+				return
+			}
+			require.NoError(t, err)
+			require.Equal(t, tc.expLeft, node.leftNodeKey)
+			require.Equal(t, tc.expRight, node.rightNodeKey)
 		})
 	}
 }
