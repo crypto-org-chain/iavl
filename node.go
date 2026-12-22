@@ -11,6 +11,7 @@ import (
 	"fmt"
 	"io"
 	"math"
+	"sync"
 
 	"github.com/cosmos/iavl/cache"
 
@@ -412,13 +413,11 @@ func (node *Node) _hash(version int64) []byte {
 	if node.hash != nil {
 		return node.hash
 	}
-
-	h := sha256.New()
-	if err := node.writeHashBytes(h, version); err != nil {
+	hash, err := node.computeHash(version)
+	if err != nil {
 		return nil
 	}
-	node.hash = h.Sum(nil)
-
+	node.hash = hash
 	return node.hash
 }
 
@@ -434,15 +433,31 @@ func (node *Node) hashWithCount(version int64) []byte {
 		return node.hash
 	}
 
-	h := sha256.New()
-	if err := node.writeHashBytesRecursively(h, version); err != nil {
-		// writeHashBytesRecursively doesn't return an error unless h.Write does,
-		// and hash.Hash.Write doesn't.
+	if !node.isLeaf() {
+		node.leftNode.hashWithCount(version)
+		node.rightNode.hashWithCount(version)
+	}
+	hash, err := node.computeHash(version)
+	if err != nil {
+		// computeHash fails only when an inner node misses a child, which a built tree never has.
 		panic(err)
 	}
-	node.hash = h.Sum(nil)
-
+	node.hash = hash
 	return node.hash
+}
+
+// Separate from bufPool, whose buffers can grow to the size of a value; these hold a value only as its hash.
+var hashBufPool = sync.Pool{New: func() any { return new(bytes.Buffer) }}
+
+func (node *Node) computeHash(version int64) ([]byte, error) {
+	buf := hashBufPool.Get().(*bytes.Buffer)
+	defer hashBufPool.Put(buf)
+	buf.Reset()
+	if err := node.writeHashBytes(buf, version); err != nil {
+		return nil, err
+	}
+	sum := sha256.Sum256(buf.Bytes())
+	return sum[:], nil
 }
 
 // validate validates the node contents
@@ -530,15 +545,6 @@ func (node *Node) writeHashBytes(w io.Writer, version int64) error {
 	}
 
 	return nil
-}
-
-// writeHashBytesRecursively writes the node's hash to the given io.Writer.
-// This function has the side-effect of calling hashWithCount.
-// It only returns an error if w.Write fails.
-func (node *Node) writeHashBytesRecursively(w io.Writer, version int64) error {
-	node.leftNode.hashWithCount(version)
-	node.rightNode.hashWithCount(version)
-	return node.writeHashBytes(w, version)
 }
 
 func (node *Node) encodedSize() int {

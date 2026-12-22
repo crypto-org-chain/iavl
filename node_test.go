@@ -166,6 +166,29 @@ func TestMakeNode_childKeys(t *testing.T) {
 	}
 }
 
+func TestNode_computeHash(t *testing.T) {
+	testCases := []struct {
+		name    string
+		keySize int
+	}{
+		{"short key", 10},
+		{"key that grows the pooled buffer", 128 << 10},
+		{"short key after a grown buffer", 10},
+	}
+	for _, tc := range testCases {
+		t.Run(tc.name, func(t *testing.T) {
+			node := NewNode(bytes.Repeat([]byte{0xab}, tc.keySize), []byte("value"))
+			h := sha256.New()
+			require.NoError(t, node.writeHashBytes(h, 1))
+			for i := 0; i < 2; i++ {
+				got, err := node.computeHash(1)
+				require.NoError(t, err)
+				require.Equal(t, h.Sum(nil), got)
+			}
+		})
+	}
+}
+
 func TestNode_validate(t *testing.T) {
 	k := []byte("key")
 	v := []byte("value")

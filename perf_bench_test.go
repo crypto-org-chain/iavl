@@ -155,3 +155,19 @@ func BenchmarkTreeLoadCold(b *testing.B) {
 		}
 	}
 }
+
+func BenchmarkWorkingHashNewLeaves(b *testing.B) {
+	r := rand.New(rand.NewSource(42))
+	b.ReportAllocs()
+	for i := 0; i < b.N; i++ {
+		b.StopTimer()
+		tree := NewMutableTree(dbm.NewMemDB(), 0, true, NewNopLogger())
+		for j := 0; j < 20_000; j++ {
+			if _, err := tree.Set(perfKey(r), perfValue(r, j)); err != nil {
+				b.Fatal(err)
+			}
+		}
+		b.StartTimer()
+		tree.WorkingHash()
+	}
+}
