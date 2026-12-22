@@ -470,6 +470,8 @@ type iteratorHookDB struct {
 	dbm.DB
 	// beforeFastIterator and afterFastIterator run once, around the opening of the next fast node iterator.
 	beforeFastIterator, afterFastIterator atomic.Pointer[func()]
+	// beforeGet runs once, inside the next Get, before it reads the DB.
+	beforeGet atomic.Pointer[func()]
 	// failSyncWrites fails the write that ends SaveVersion under SyncOption; the flushes before it still reach the DB.
 	failSyncWrites atomic.Bool
 }
@@ -490,6 +492,11 @@ func (b *syncWriteFailBatch) WriteSync() error {
 		return errSyncWrite
 	}
 	return b.Batch.WriteSync()
+}
+
+func (db *iteratorHookDB) Get(key []byte) ([]byte, error) {
+	runOnce(&db.beforeGet)
+	return db.DB.Get(key)
 }
 
 func (db *iteratorHookDB) Iterator(start, end []byte) (dbm.Iterator, error) {
