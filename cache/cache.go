@@ -1,11 +1,5 @@
 package cache
 
-import (
-	"container/list"
-
-	ibytes "github.com/cosmos/iavl/internal/bytes"
-)
-
 // Node represents a node eligible for caching.
 type Node interface {
 	GetKey() []byte
@@ -45,44 +39,61 @@ type Cache interface {
 // customization and the ability to estimate the byte
 // size of the cache.
 type lruCache struct {
-	dict            map[string]*list.Element // FastNode cache.
-	maxElementCount int                      // FastNode the maximum number of nodes in the cache.
-	ll              *list.List               // LRU queue of cache elements. Used for deletion.
+	dict            map[string]*entry
+	maxElementCount int
+	head, tail      *entry
+}
+
+// entry keeps its map key so eviction needs no call to Node.GetKey, which allocates for tree nodes.
+type entry struct {
+	key        string
+	node       Node
+	prev, next *entry
 }
 
 var _ Cache = (*lruCache)(nil)
 
 func New(maxElementCount int) Cache {
 	return &lruCache{
-		dict:            make(map[string]*list.Element),
+		dict:            make(map[string]*entry),
 		maxElementCount: maxElementCount,
-		ll:              list.New(),
 	}
 }
 
 func (c *lruCache) Add(node Node) Node {
 	key := string(node.GetKey())
 	if e, exists := c.dict[key]; exists {
-		c.ll.MoveToFront(e)
-		old := e.Value
-		e.Value = node
-		return old.(Node)
+		c.moveToFront(e)
+		old := e.node
+		e.node = node
+		return old
 	}
 
-	elem := c.ll.PushFront(node)
-	c.dict[key] = elem
-
-	if c.ll.Len() > c.maxElementCount {
-		oldest := c.ll.Back()
-		return c.remove(oldest)
+	if c.maxElementCount <= 0 {
+		return node
 	}
-	return nil
+
+	if len(c.dict) < c.maxElementCount {
+		e := &entry{key: key, node: node}
+		c.dict[key] = e
+		c.pushFront(e)
+		return nil
+	}
+
+	// Full: reuse the evicted entry so a steady-state Add does not allocate.
+	e := c.tail
+	old := e.node
+	delete(c.dict, e.key)
+	e.key, e.node = key, node
+	c.dict[key] = e
+	c.moveToFront(e)
+	return old
 }
 
 func (c *lruCache) Get(key []byte) Node {
-	if ele, hit := c.dict[string(key)]; hit {
-		c.ll.MoveToFront(ele)
-		return ele.Value.(Node)
+	if e, hit := c.dict[string(key)]; hit {
+		c.moveToFront(e)
+		return e.node
 	}
 	return nil
 }
@@ -93,25 +104,48 @@ func (c *lruCache) Has(key []byte) bool {
 }
 
 func (c *lruCache) Len() int {
-	return c.ll.Len()
+	return len(c.dict)
 }
 
 func (c *lruCache) Remove(key []byte) Node {
-	keyS := string(key)
-	if elem, exists := c.dict[keyS]; exists {
-		return c.removeWithKey(elem, keyS)
+	e, exists := c.dict[string(key)]
+	if !exists {
+		return nil
 	}
-	return nil
+	delete(c.dict, e.key)
+	c.unlink(e)
+	return e.node
 }
 
-func (c *lruCache) remove(e *list.Element) Node {
-	removed := c.ll.Remove(e).(Node)
-	delete(c.dict, ibytes.UnsafeBytesToStr(removed.GetKey()))
-	return removed
+func (c *lruCache) pushFront(e *entry) {
+	e.prev, e.next = nil, c.head
+	if c.head != nil {
+		c.head.prev = e
+	}
+	c.head = e
+	if c.tail == nil {
+		c.tail = e
+	}
 }
 
-func (c *lruCache) removeWithKey(e *list.Element, key string) Node {
-	removed := c.ll.Remove(e).(Node)
-	delete(c.dict, key)
-	return removed
+func (c *lruCache) unlink(e *entry) {
+	if e.prev != nil {
+		e.prev.next = e.next
+	} else {
+		c.head = e.next
+	}
+	if e.next != nil {
+		e.next.prev = e.prev
+	} else {
+		c.tail = e.prev
+	}
+	e.prev, e.next = nil, nil
+}
+
+func (c *lruCache) moveToFront(e *entry) {
+	if c.head == e {
+		return
+	}
+	c.unlink(e)
+	c.pushFront(e)
 }
