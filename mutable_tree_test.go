@@ -8,6 +8,7 @@ import (
 	"sort"
 	"strconv"
 	"sync"
+	"sync/atomic"
 	"testing"
 
 	"github.com/cosmos/iavl/fastnode"
@@ -355,6 +356,10 @@ func TestMutableTree_Version(t *testing.T) {
 	v, err := tree.GetLatestVersion()
 	require.NoError(t, err)
 	require.Equal(t, int64(2), v)
+
+	_, err = tree.LoadVersion(1)
+	require.NoError(t, err)
+	require.Equal(t, int64(1), tree.Version())
 }
 
 func checkGetVersioned(t *testing.T, tree *MutableTree, version int64, key, value []byte) {
@@ -1447,6 +1452,94 @@ func (db *getFailDB) Get(key []byte) ([]byte, error) {
 	return db.DB.Get(key)
 }
 
+func TestMutableTree_GetImmutableServesLastTwoSavedFromMemory(t *testing.T) {
+	const savedVersions = 3
+	key := []byte("key")
+	testCases := []struct {
+		name string
+		// loaded is the version a new tree loads; 0 keeps the tree that saved every version.
+		loaded int64
+		// overwriteTo reloads the tree that saved every version with LoadVersionForOverwriting.
+		overwriteTo int64
+		// latestTo moves the latest version forward, as SaveVersion does just before it publishes the new tree.
+		latestTo  int64
+		deleteTo  int64
+		version   int64
+		readsRoot bool
+		// saveAfter saves another version after GetImmutable, which must not change the returned tree.
+		saveAfter bool
+	}{
+		{name: "latest saved version", version: 3},
+		{name: "latest saved version, then save another", version: 3, saveAfter: true},
+		{name: "previous saved version", version: 2},
+		{name: "older version", version: 1, readsRoot: true},
+		{name: "deleted previous version", deleteTo: 2, version: 2, readsRoot: true},
+		{name: "loaded older version", loaded: 2, version: 2},
+		{name: "version after the loaded one", loaded: 2, version: 3, readsRoot: true},
+		{name: "overwritten-to version", overwriteTo: 2, version: 2},
+		// Fails if publishSaved keeps a newer prev after loading an older version.
+		{name: "version removed by overwriting, while it is saved again", overwriteTo: 2, latestTo: 3, version: 3, readsRoot: true},
+	}
+
+	for _, tc := range testCases {
+		t.Run(tc.name, func(t *testing.T) {
+			db := &getFailDB{DB: dbm.NewMemDB()}
+			tree := NewMutableTree(db, 0, false, NewNopLogger())
+			hashes := make(map[int64][]byte, savedVersions)
+			for v := int64(1); v <= savedVersions; v++ {
+				_, err := tree.Set(key, []byte(strconv.FormatInt(v, 10)))
+				require.NoError(t, err)
+				hashes[v], _, err = tree.SaveVersion()
+				require.NoError(t, err)
+			}
+			if tc.loaded > 0 {
+				tree = NewMutableTree(db, 0, false, NewNopLogger())
+				_, err := tree.LoadVersion(tc.loaded)
+				require.NoError(t, err)
+			}
+			if tc.overwriteTo > 0 {
+				require.NoError(t, tree.LoadVersionForOverwriting(tc.overwriteTo))
+			}
+			if tc.latestTo > 0 {
+				tree.ndb.resetLatestVersion(tc.latestTo)
+			}
+			if tc.deleteTo > 0 {
+				require.NoError(t, tree.DeleteVersionsTo(tc.deleteTo))
+			}
+
+			db.failKey = nodeKeyFormat.Key(GetRootKey(tc.version))
+			immutable, err := tree.GetImmutable(tc.version)
+			if tc.readsRoot {
+				require.ErrorIs(t, err, errFailedGet)
+				return
+			}
+			require.NoError(t, err)
+			if tc.saveAfter {
+				_, err := tree.Set(key, []byte("next"))
+				require.NoError(t, err)
+				_, _, err = tree.SaveVersion()
+				require.NoError(t, err)
+			}
+			require.Equal(t, tc.version, immutable.Version())
+			require.Equal(t, hashes[tc.version], immutable.Hash())
+			value, err := immutable.Get(key)
+			require.NoError(t, err)
+			require.Equal(t, strconv.FormatInt(tc.version, 10), string(value))
+
+			// A caller changing its tree must not change the tree the next caller gets.
+			immutable.root = nil
+			again, err := tree.GetImmutable(tc.version)
+			require.NoError(t, err)
+			require.Equal(t, hashes[tc.version], again.Hash())
+		})
+	}
+
+	t.Run("version 0 of an empty tree does not exist", func(t *testing.T) {
+		_, err := NewMutableTree(dbm.NewMemDB(), 0, false, NewNopLogger()).GetImmutable(0)
+		require.ErrorIs(t, err, ErrVersionDoesNotExist)
+	})
+}
+
 func setupTreeAndMirror(t *testing.T, numEntries int, skipFastStorageUpgrade bool) (*MutableTree, [][]string) {
 	db := dbm.NewMemDB()
 
@@ -1706,4 +1799,169 @@ func TestReferenceRootPruning(t *testing.T) {
 
 	_, err = tree.Set([]byte("foo"), []byte("bar*"))
 	require.NoError(t, err)
+}
+
+func TestSavedVersionReadsDuringWrites(t *testing.T) {
+	const (
+		numKeys         = 32
+		minVersionsRead = 20
+		// Stops the writer if the reader never gets scheduled.
+		maxVersions = 5000
+	)
+	keys := make([][]byte, numKeys)
+	for i := range keys {
+		keys[i] = []byte(fmt.Sprintf("key-%02d", i))
+	}
+
+	testCases := []struct {
+		name                   string
+		skipFastStorageUpgrade bool
+	}{
+		{"fast storage", false},
+		{"no fast storage", true},
+	}
+
+	for _, tc := range testCases {
+		t.Run(tc.name, func(t *testing.T) {
+			// With a node cache, a saved tree shares its node objects with the working tree.
+			tree := NewMutableTree(dbm.NewMemDB(), 1000, tc.skipFastStorageUpgrade, NewNopLogger())
+			var savedHashes sync.Map // version -> hash returned by SaveVersion
+			writeVersion := func(version int64) {
+				_, _, err := tree.Remove(keys[version%numKeys])
+				require.NoError(t, err)
+				value := []byte(strconv.FormatInt(version, 10))
+				for _, key := range keys {
+					_, err := tree.Set(key, value)
+					require.NoError(t, err)
+					// Lets the reader run between writes on a single CPU.
+					runtime.Gosched()
+				}
+				hash, _, err := tree.SaveVersion()
+				require.NoError(t, err)
+				savedHashes.Store(version, hash)
+			}
+			writeVersion(1)
+
+			readVersion := func(version int64) error {
+				saved, err := tree.GetImmutable(version)
+				if err != nil {
+					return err
+				}
+				if want, ok := savedHashes.Load(version); ok && !bytes.Equal(saved.Hash(), want.([]byte)) {
+					return fmt.Errorf("GetImmutable(%d): Hash %X, want %X", version, saved.Hash(), want)
+				}
+				want := []byte(strconv.FormatInt(version, 10))
+				for _, key := range keys {
+					value, err := saved.Get(key)
+					if err != nil {
+						return err
+					}
+					if !bytes.Equal(value, want) {
+						return fmt.Errorf("version %d key %s: got value %q, want %q", version, key, value, want)
+					}
+					proof, err := saved.GetMembershipProof(key)
+					if err != nil {
+						return err
+					}
+					verified, err := saved.VerifyMembership(proof, key)
+					if err != nil {
+						return err
+					}
+					if !verified {
+						return fmt.Errorf("version %d key %s: membership proof does not verify", version, key)
+					}
+				}
+				itr, err := saved.Iterator(nil, nil, true)
+				if err != nil {
+					return err
+				}
+				defer itr.Close()
+				count := 0
+				for ; itr.Valid(); itr.Next() {
+					if !bytes.Equal(itr.Value(), want) {
+						return fmt.Errorf("version %d key %s: iterated value %q, want %q", version, itr.Key(), itr.Value(), want)
+					}
+					count++
+				}
+				if count != numKeys {
+					return fmt.Errorf("version %d: iterated %d keys, want %d", version, count, numKeys)
+				}
+				return itr.Error()
+			}
+
+			var hashesChecked atomic.Int64
+			readLatest := func() (int64, error) {
+				version := tree.Version()
+				hash := tree.Hash()
+				// Saves only move Version forward, so an unchanged Version means Hash read that version.
+				// A version published but not yet returned by SaveVersion has no recorded hash.
+				if want, ok := savedHashes.Load(version); ok && tree.Version() == version {
+					if !bytes.Equal(hash, want.([]byte)) {
+						return version, fmt.Errorf("version %d: Hash %X, want %X", version, hash, want)
+					}
+					hashesChecked.Add(1)
+				}
+				// Lets a save land between Version and GetVersioned on one CPU.
+				runtime.Gosched()
+				want := []byte(strconv.FormatInt(version, 10))
+				for _, key := range keys {
+					value, err := tree.GetVersioned(key, version)
+					if err != nil {
+						return version, err
+					}
+					if !bytes.Equal(value, want) {
+						return version, fmt.Errorf("GetVersioned(%s, %d): got value %q, want %q", key, version, value, want)
+					}
+				}
+				if err := readVersion(version); err != nil {
+					return version, err
+				}
+				// version-1 is the previous published tree.
+				if version > 1 {
+					return version, readVersion(version - 1)
+				}
+				return version, nil
+			}
+
+			var (
+				versionsRead atomic.Int64
+				readerFailed atomic.Bool
+			)
+			done := make(chan struct{})
+			stopReader := sync.OnceFunc(func() { close(done) })
+			defer stopReader()
+			readerErr := make(chan error, 1)
+			go func() {
+				readerErr <- func() error {
+					var last int64
+					for {
+						select {
+						case <-done:
+							return nil
+						default:
+						}
+						version, err := readLatest()
+						if err != nil {
+							readerFailed.Store(true)
+							return err
+						}
+						if version != last {
+							versionsRead.Add(1)
+							last = version
+						}
+						// Lets the writer run between reads on a single CPU.
+						runtime.Gosched()
+					}
+				}()
+			}()
+
+			for v := int64(2); !readerFailed.Load() && versionsRead.Load() < minVersionsRead && v <= maxVersions; v++ {
+				writeVersion(v)
+			}
+			stopReader()
+			require.NoError(t, <-readerErr)
+			require.GreaterOrEqual(t, versionsRead.Load(), int64(minVersionsRead), "reader saw too few versions to overlap the writes")
+			require.Positive(t, hashesChecked.Load(), "reader never compared Hash with a saved version")
+		})
+	}
 }
