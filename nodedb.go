@@ -526,13 +526,14 @@ func (ndb *nodeDB) deleteVersion(version int64, cache *rootkeyCache) error {
 		if err != nil {
 			return err
 		}
-		// ensure that the given version is not included in the root search
-		if err := ndb.deleteFromPruning(ndb.nodeKey(literalRootKey)); err != nil {
+		// the root should be reformatted to (version, 0) in the DB.
+		// Readers share this node through the node cache, so its key must not change.
+		// Save before deleting: the batch can flush in between, and the next version still needs the root.
+		if err := ndb.saveNodeFromPruning(&NodeKey{version: version, nonce: 0}, root); err != nil {
 			return err
 		}
-		// instead, the root should be reformatted to (version, 0) in the DB.
-		// Readers share this node through the node cache, so its key must not change.
-		if err := ndb.saveNodeFromPruning(&NodeKey{version: version, nonce: 0}, root); err != nil {
+		// ensure that the given version is not included in the root search
+		if err := ndb.deleteFromPruning(ndb.nodeKey(literalRootKey)); err != nil {
 			return err
 		}
 	}

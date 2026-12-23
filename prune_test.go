@@ -12,23 +12,23 @@ import (
 	"github.com/stretchr/testify/suite"
 )
 
-type PruneSharedNodeTestSuite struct {
+type PruneTestSuite struct {
 	suite.Suite
 	tree *MutableTree
 }
 
-func TestPruneSharedNodeTestSuite(t *testing.T) {
-	suite.Run(t, new(PruneSharedNodeTestSuite))
+func TestPruneTestSuite(t *testing.T) {
+	suite.Run(t, new(PruneTestSuite))
 }
 
-func (s *PruneSharedNodeTestSuite) newTree(db dbm.DB, cacheSize int) {
-	s.tree = NewMutableTree(db, cacheSize, true, NewNopLogger())
+func (s *PruneTestSuite) newTree(db dbm.DB, cacheSize int, options ...Option) {
+	s.tree = NewMutableTree(db, cacheSize, true, NewNopLogger(), options...)
 	_, err := s.tree.Load()
 	s.Require().NoError(err)
 }
 
 // save commits one version that sets the given keys to values unique to that version.
-func (s *PruneSharedNodeTestSuite) save(keys ...string) {
+func (s *PruneTestSuite) save(keys ...string) {
 	for _, key := range keys {
 		_, err := s.tree.Set([]byte(key), []byte(fmt.Sprintf("%s-%d", key, s.tree.WorkingVersion())))
 		s.Require().NoError(err)
@@ -37,7 +37,7 @@ func (s *PruneSharedNodeTestSuite) save(keys ...string) {
 	s.Require().NoError(err)
 }
 
-func (s *PruneSharedNodeTestSuite) TestSharedNodeKeepsKey() {
+func (s *PruneTestSuite) TestSharedNodeKeepsKey() {
 	rootKey := &NodeKey{version: 1, nonce: 1}
 	reformattedKey := &NodeKey{version: 1, nonce: 0}
 
@@ -100,7 +100,7 @@ func (s *PruneSharedNodeTestSuite) TestSharedNodeKeepsKey() {
 	}
 }
 
-func (s *PruneSharedNodeTestSuite) TestConcurrentReaders() {
+func (s *PruneTestSuite) TestConcurrentReaders() {
 	const (
 		cacheSize = 1
 		changes   = 500
@@ -148,6 +148,113 @@ func (s *PruneSharedNodeTestSuite) TestConcurrentReaders() {
 		}
 	}
 	s.Require().LessOrEqual(cachedRoots, cacheSize, "evicted roots stayed in the cache")
+}
+
+type flushHookDB struct {
+	dbm.DB
+	onFlush func()
+}
+
+func (db *flushHookDB) NewBatchWithSize(size int) dbm.Batch {
+	return &flushHookBatch{Batch: db.DB.NewBatchWithSize(size), db: db}
+}
+
+type flushHookBatch struct {
+	dbm.Batch
+	db *flushHookDB
+}
+
+func (b *flushHookBatch) Write() error {
+	if err := b.Batch.Write(); err != nil {
+		return err
+	}
+	b.db.onFlush()
+	return nil
+}
+
+func (s *PruneTestSuite) contents(db dbm.DB) map[string]string {
+	itr, err := db.Iterator(nil, nil)
+	s.Require().NoError(err)
+	defer itr.Close()
+	contents := make(map[string]string)
+	for ; itr.Valid(); itr.Next() {
+		contents[string(itr.Key())] = string(itr.Value())
+	}
+	s.Require().NoError(itr.Error())
+	return contents
+}
+
+func (s *PruneTestSuite) TestInterruptedPrune() {
+	testCases := []struct {
+		name     string
+		malleate func()
+		pruneTo  int64
+	}{
+		{
+			name: "root referenced by the latest version",
+			malleate: func() {
+				s.save("a")
+				s.save()
+			},
+			pruneTo: 1,
+		},
+		{
+			name: "root referenced by several versions",
+			malleate: func() {
+				s.save("a", "b", "c")
+				s.save()
+				s.save()
+				s.save()
+			},
+			pruneTo: 2,
+		},
+		{
+			name: "referenced root orphaned later in the same prune",
+			malleate: func() {
+				s.save("a")
+				s.save()
+				s.save("a")
+				s.save()
+			},
+			pruneTo: 3,
+		},
+	}
+
+	for _, tc := range testCases {
+		s.Run(tc.name, func() {
+			db := &flushHookDB{DB: dbm.NewMemDB(), onFlush: func() {}}
+			// A threshold of 1 flushes between every two writes, so each flush is a point where a crash can stop the prune.
+			s.newTree(db, 100, FlushThresholdOption(1))
+			tc.malleate()
+			latest, hash := s.tree.Version(), s.tree.Hash()
+
+			var crashed []map[string]string
+			db.onFlush = func() { crashed = append(crashed, s.contents(db)) }
+			s.Require().NoError(s.tree.DeleteVersionsTo(tc.pruneTo))
+			pruned := s.contents(db)
+			s.Require().Greater(len(crashed), 1, "the prune must flush partway")
+			for version := int64(1); version <= tc.pruneTo; version++ {
+				s.Require().NotContains(pruned, string(s.tree.ndb.nodeKey(GetRootKey(version))), "version %d must be pruned", version)
+			}
+
+			for i, contents := range crashed {
+				restarted := dbm.NewMemDB()
+				for key, value := range contents {
+					s.Require().NoError(restarted.Set([]byte(key), []byte(value)))
+				}
+
+				for version := tc.pruneTo + 1; version <= latest; version++ {
+					s.tree = NewMutableTree(restarted, 0, true, NewNopLogger())
+					_, err := s.tree.LoadVersion(version)
+					s.Require().NoError(err, "version %d after flush %d", version, i)
+				}
+				s.Require().Equal(hash, s.tree.Hash())
+
+				s.Require().NoError(s.tree.DeleteVersionsTo(tc.pruneTo))
+				s.Require().Equal(pruned, s.contents(restarted), "resumed after flush %d", i)
+			}
+		})
+	}
 }
 
 func TestAsyncPruning(t *testing.T) {
