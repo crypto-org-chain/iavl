@@ -2,12 +2,153 @@ package iavl
 
 import (
 	"fmt"
+	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
 	dbm "github.com/cosmos/iavl/db"
 	"github.com/stretchr/testify/require"
+	"github.com/stretchr/testify/suite"
 )
+
+type PruneSharedNodeTestSuite struct {
+	suite.Suite
+	tree *MutableTree
+}
+
+func TestPruneSharedNodeTestSuite(t *testing.T) {
+	suite.Run(t, new(PruneSharedNodeTestSuite))
+}
+
+func (s *PruneSharedNodeTestSuite) newTree(db dbm.DB, cacheSize int) {
+	s.tree = NewMutableTree(db, cacheSize, true, NewNopLogger())
+	_, err := s.tree.Load()
+	s.Require().NoError(err)
+}
+
+// save commits one version that sets the given keys to values unique to that version.
+func (s *PruneSharedNodeTestSuite) save(keys ...string) {
+	for _, key := range keys {
+		_, err := s.tree.Set([]byte(key), []byte(fmt.Sprintf("%s-%d", key, s.tree.WorkingVersion())))
+		s.Require().NoError(err)
+	}
+	_, _, err := s.tree.SaveVersion()
+	s.Require().NoError(err)
+}
+
+func (s *PruneSharedNodeTestSuite) TestSharedNodeKeepsKey() {
+	rootKey := &NodeKey{version: 1, nonce: 1}
+	reformattedKey := &NodeKey{version: 1, nonce: 0}
+
+	testCases := []struct {
+		name           string
+		malleate       func() *Node
+		pruneTo        int64
+		expReformatted bool
+	}{
+		{
+			name: "root referenced by the next version",
+			malleate: func() *Node {
+				s.save("a")
+				s.save()
+				reader, err := s.tree.GetImmutable(2)
+				s.Require().NoError(err)
+				return reader.root
+			},
+			pruneTo:        1,
+			expReformatted: true,
+		},
+		{
+			name: "orphaned root that was already reformatted",
+			malleate: func() *Node {
+				s.save("a")
+				s.save()
+				s.save("b")
+				s.save("a")
+				s.Require().NoError(s.tree.DeleteVersionsTo(1))
+
+				// Reload, so the reformatted node is cached under its original key.
+				s.newTree(s.tree.ndb.db, 100)
+				reader, err := s.tree.GetImmutable(3)
+				s.Require().NoError(err)
+				node, err := reader.root.getLeftNode(reader)
+				s.Require().NoError(err)
+				return node
+			},
+			pruneTo:        3,
+			expReformatted: false,
+		},
+	}
+
+	for _, tc := range testCases {
+		s.Run(tc.name, func() {
+			s.newTree(dbm.NewMemDB(), 100)
+			node := tc.malleate()
+			s.Require().Equal(rootKey.GetKey(), node.GetKey())
+
+			s.Require().NoError(s.tree.DeleteVersionsTo(tc.pruneTo))
+
+			s.Require().Equal(rootKey.GetKey(), node.GetKey())
+			has, err := s.tree.ndb.db.Has(s.tree.ndb.nodeKey(rootKey.GetKey()))
+			s.Require().NoError(err)
+			s.Require().False(has)
+			has, err = s.tree.ndb.db.Has(s.tree.ndb.nodeKey(reformattedKey.GetKey()))
+			s.Require().NoError(err)
+			s.Require().Equal(tc.expReformatted, has)
+		})
+	}
+}
+
+func (s *PruneSharedNodeTestSuite) TestConcurrentReaders() {
+	const (
+		cacheSize = 1
+		changes   = 500
+	)
+	keys := []string{"a", "b", "c", "d", "e", "f", "g", "h", "i", "j", "k", "l", "m", "n", "o", "p"}
+	s.newTree(dbm.NewMemDB(), cacheSize)
+	s.save(keys...)
+	for i := 0; i < changes; i++ {
+		s.save(keys[i%len(keys)])
+		s.save()
+	}
+	latest := s.tree.Version()
+	reader, err := s.tree.GetImmutable(latest)
+	s.Require().NoError(err)
+
+	// Cache misses by readers evict the roots that pruning is reformatting.
+	var stop atomic.Bool
+	var started, wg sync.WaitGroup
+	for g := 0; g < 4; g++ {
+		started.Add(1)
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for i := 0; !stop.Load(); i++ {
+				value, err := reader.Get([]byte(keys[i%len(keys)]))
+				if i == 0 {
+					started.Done()
+				}
+				if !s.NoError(err) || !s.NotNil(value) {
+					return
+				}
+			}
+		}()
+	}
+	started.Wait()
+	err = s.tree.DeleteVersionsTo(latest - 1)
+	stop.Store(true)
+	wg.Wait()
+	s.Require().NoError(err)
+
+	cachedRoots := 0
+	for v := int64(1); v <= latest; v++ {
+		if s.tree.ndb.nodeCache.Has(GetRootKey(v)) {
+			cachedRoots++
+		}
+	}
+	s.Require().LessOrEqual(cachedRoots, cacheSize, "evicted roots stayed in the cache")
+}
 
 func TestAsyncPruning(t *testing.T) {
 	db, err := dbm.NewDB("test", "goleveldb", t.TempDir())

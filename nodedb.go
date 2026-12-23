@@ -411,8 +411,8 @@ func (ndb *nodeDB) deleteFromPruning(key []byte) error {
 	return ndb.batch.Delete(key)
 }
 
-// saveNodeFromPruning saves the orphan nodes to the pruning process.
-func (ndb *nodeDB) saveNodeFromPruning(node *Node) error {
+// saveNodeFromPruning saves the node under nk, which may differ from the node's own key.
+func (ndb *nodeDB) saveNodeFromPruning(nk *NodeKey, node *Node) error {
 	if ndb.IsCommitting() {
 		// if the nodeDB is committing, the pruning process will be done after the committing.
 		<-ndb.chCommitting
@@ -427,7 +427,7 @@ func (ndb *nodeDB) saveNodeFromPruning(node *Node) error {
 	if err := node.writeBytes(&buf); err != nil {
 		return err
 	}
-	return ndb.batch.Set(ndb.nodeKey(node.GetKey()), buf.Bytes())
+	return ndb.batch.Set(ndb.nodeKey(nk.GetKey()), buf.Bytes())
 }
 
 // rootkey cache of two elements, attempting to mimic a direct-mapped cache.
@@ -483,24 +483,25 @@ func (ndb *nodeDB) deleteVersion(version int64, cache *rootkeyCache) error {
 
 	if rootKey != nil {
 		if err := ndb.traverseOrphansWithRootkeyCache(cache, version, version+1, func(orphan *Node) error {
-			if orphan.nodeKey.nonce == 0 && !orphan.isLegacy {
+			if orphan.isLegacy {
+				return ndb.deleteFromPruning(ndb.legacyNodeKey(orphan.hash))
+			}
+			// Readers share this node through the node cache, so its key must not change.
+			nk := *orphan.nodeKey
+			if nk.nonce == 0 {
 				// if the orphan is a reformatted root, it can be a legacy root
 				// so it should be removed from the pruning process.
 				if err := ndb.deleteFromPruning(ndb.legacyNodeKey(orphan.hash)); err != nil {
 					return err
 				}
 			}
-			if orphan.nodeKey.nonce == 1 && orphan.nodeKey.version < version {
+			if nk.nonce == 1 && nk.version < version {
 				// if the orphan is referred to the previous root, it should be reformatted
 				// to (version, 0), because the root (version, 1) should be removed but not
 				// applied now due to the batch writing.
-				orphan.nodeKey.nonce = 0
+				nk.nonce = 0
 			}
-			nk := orphan.GetKey()
-			if orphan.isLegacy {
-				return ndb.deleteFromPruning(ndb.legacyNodeKey(nk))
-			}
-			return ndb.deleteFromPruning(ndb.nodeKey(nk))
+			return ndb.deleteFromPruning(ndb.nodeKey(nk.GetKey()))
 		}); err != nil && !errors.Is(err, ErrVersionDoesNotExist) {
 			return err
 		}
@@ -529,9 +530,9 @@ func (ndb *nodeDB) deleteVersion(version int64, cache *rootkeyCache) error {
 		if err := ndb.deleteFromPruning(ndb.nodeKey(literalRootKey)); err != nil {
 			return err
 		}
-		// instead, the root should be reformatted to (version, 0)
-		root.nodeKey.nonce = 0
-		if err := ndb.saveNodeFromPruning(root); err != nil {
+		// instead, the root should be reformatted to (version, 0) in the DB.
+		// Readers share this node through the node cache, so its key must not change.
+		if err := ndb.saveNodeFromPruning(&NodeKey{version: version, nonce: 0}, root); err != nil {
 			return err
 		}
 	}
