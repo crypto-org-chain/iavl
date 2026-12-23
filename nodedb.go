@@ -80,7 +80,7 @@ type nodeDB struct {
 	cancel context.CancelFunc
 	logger Logger
 
-	mtx                      sync.RWMutex     // Read/write lock.
+	mtx                      sync.RWMutex     // Read/write lock; GetNode takes it only on a cache miss.
 	done                     chan struct{}    // Channel to signal that the pruning process is done.
 	db                       dbm.DB           // Persistent node storage.
 	batch                    dbm.Batch        // Batched writing buffer.
@@ -91,8 +91,8 @@ type nodeDB struct {
 	latestVersion            int64            // Latest version of nodeDB.
 	pruneVersion             int64            // Version to prune up to.
 	legacyLatestVersion      int64            // Latest version of nodeDB in legacy format.
-	nodeCache                cache.Cache      // Cache for nodes in the regular tree that consists of key-value pairs at any version.
-	fastNodeCache            cache.Cache      // Cache for nodes in the fast index that represents only key-value pairs at the latest version.
+	nodeCache                cache.Cache      // Cache for nodes in the regular tree at any version; safe for concurrent use without mtx.
+	fastNodeCache            cache.Cache      // Cache for nodes in the fast index that represents only key-value pairs at the latest version; guarded by mtx.
 	pendingFastNodeAdditions []*fastnode.Node // Fast nodes to add to cache after batch commit.
 	pendingFastNodeRemovals  [][]byte         // Fast node keys to remove from cache after batch commit.
 	fastIndexVersion         atomic.Int64     // Version that readers may serve from the fast index, or fastIndexDirty. Written under mtx.
@@ -119,7 +119,7 @@ func newNodeDB(db dbm.DB, cacheSize int, opts Options, lg Logger) *nodeDB {
 		latestVersion:       0, // initially invalid
 		legacyLatestVersion: 0,
 		pruneVersion:        0,
-		nodeCache:           cache.New(cacheSize),
+		nodeCache:           cache.NewSharded(cacheSize),
 		fastNodeCache:       cache.New(fastNodeCacheSize),
 		versionReaders:      make(map[int64]uint32, 8),
 		storageVersion:      string(storeVersion),
@@ -139,20 +139,19 @@ func newNodeDB(db dbm.DB, cacheSize int, opts Options, lg Logger) *nodeDB {
 // It is used for both formats of nodes: legacy and new.
 // `legacy`: nk is the hash of the node. `new`: <version><nonce>.
 func (ndb *nodeDB) GetNode(nk []byte) (*Node, error) {
-	ndb.mtx.Lock()
-	defer ndb.mtx.Unlock()
-
 	if nk == nil {
 		return nil, ErrNodeMissingNodeKey
 	}
 
-	// Check the cache.
 	if cachedNode := ndb.nodeCache.Get(nk); cachedNode != nil {
 		ndb.opts.Stat.IncCacheHitCnt()
 		return cachedNode.(*Node), nil
 	}
 
 	ndb.opts.Stat.IncCacheMissCnt()
+	// Held through the Add, or a rollback that saves this key again after the db read would leave the old node cached.
+	ndb.mtx.RLock()
+	defer ndb.mtx.RUnlock()
 
 	// Doesn't exist, load.
 	isLegcyNode := len(nk) == hashSize
@@ -261,7 +260,6 @@ func (ndb *nodeDB) SaveNode(node *Node) error {
 		return err
 	}
 
-	ndb.logger.Debug("BATCH SAVE", "node", node)
 	ndb.nodeCache.Add(node)
 	return nil
 }

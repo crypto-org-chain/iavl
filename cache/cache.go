@@ -1,10 +1,6 @@
 package cache
 
-import (
-	"container/list"
-
-	ibytes "github.com/cosmos/iavl/internal/bytes"
-)
+import "sync/atomic"
 
 // Node represents a node eligible for caching.
 type Node interface {
@@ -14,9 +10,10 @@ type Node interface {
 // Cache is an in-memory structure to persist nodes for quick access.
 // Please see lruCache for more details about why we need a custom
 // cache implementation.
+// Implementations are safe for concurrent use only where their constructor says so.
 type Cache interface {
-	// Adds node to cache. If full and had to remove the oldest element,
-	// returns the oldest, otherwise nil.
+	// Adds node to cache. Returns the node left out, if any: the one it replaced
+	// or evicted, or node itself when the cache has no room for it.
 	// CONTRACT: node can never be nil. Otherwise, cache panics.
 	Add(node Node) Node
 
@@ -45,46 +42,101 @@ type Cache interface {
 // customization and the ability to estimate the byte
 // size of the cache.
 type lruCache struct {
-	dict            map[string]*list.Element // FastNode cache.
-	maxElementCount int                      // FastNode the maximum number of nodes in the cache.
-	ll              *list.List               // LRU queue of cache elements. Used for deletion.
+	dict       map[string]*entry
+	free       *freeSlots
+	head, tail *entry
+	// seq counts pushes to the front, so seq-e.seq bounds entry e's position.
+	seq int
+}
+
+// freeSlots is the unused capacity all shards of a cache draw from; for an unsharded cache the atomic is uncontended.
+type freeSlots struct{ n atomic.Int64 }
+
+func newFreeSlots(n int) *freeSlots {
+	f := &freeSlots{}
+	f.n.Store(int64(n))
+	return f
+}
+
+// take only reads once the cache is full, so steady-state Adds on different shards do not contend.
+func (f *freeSlots) take() bool {
+	for n := f.n.Load(); n > 0; n = f.n.Load() {
+		if f.n.CompareAndSwap(n, n-1) {
+			return true
+		}
+	}
+	return false
+}
+
+func (f *freeSlots) give() { f.n.Add(1) }
+
+// entry keeps its map key so eviction needs no call to Node.GetKey, which allocates for tree nodes.
+type entry struct {
+	key        string
+	node       Node
+	prev, next *entry
+	seq        int
 }
 
 var _ Cache = (*lruCache)(nil)
 
+// New returns an LRU cache that is not safe for concurrent use.
 func New(maxElementCount int) Cache {
-	return &lruCache{
-		dict:            make(map[string]*list.Element),
-		maxElementCount: maxElementCount,
-		ll:              list.New(),
-	}
+	return newLRU(newFreeSlots(maxElementCount))
+}
+
+func newLRU(free *freeSlots) *lruCache {
+	return &lruCache{dict: make(map[string]*entry), free: free}
 }
 
 func (c *lruCache) Add(node Node) Node {
-	key := string(node.GetKey())
+	return c.add(string(node.GetKey()), node)
+}
+
+func (c *lruCache) add(key string, node Node) Node {
 	if e, exists := c.dict[key]; exists {
-		c.ll.MoveToFront(e)
-		old := e.Value
-		e.Value = node
-		return old.(Node)
+		c.moveToFront(e)
+		old := e.node
+		e.node = node
+		return old
 	}
 
-	elem := c.ll.PushFront(node)
-	c.dict[key] = elem
+	if c.free.take() {
+		e := &entry{key: key, node: node}
+		c.dict[key] = e
+		c.pushFront(e)
+		return nil
+	}
 
-	if c.ll.Len() > c.maxElementCount {
-		oldest := c.ll.Back()
-		return c.remove(oldest)
+	if c.tail == nil {
+		return node
+	}
+
+	// Full: reuse the evicted entry so a steady-state Add does not allocate.
+	e := c.tail
+	old := e.node
+	delete(c.dict, e.key)
+	e.key, e.node = key, node
+	c.dict[key] = e
+	c.moveToFront(e)
+	return old
+}
+
+func (c *lruCache) Get(key []byte) Node {
+	if e, hit := c.dict[string(key)]; hit {
+		c.moveToFront(e)
+		return e.node
 	}
 	return nil
 }
 
-func (c *lruCache) Get(key []byte) Node {
-	if ele, hit := c.dict[string(key)]; hit {
-		c.ll.MoveToFront(ele)
-		return ele.Value.(Node)
+// peek returns the node without promoting it, and an upper bound on its position from the front.
+func (c *lruCache) peek(key []byte) (node Node, position int) {
+	e, hit := c.dict[string(key)]
+	if !hit {
+		return nil, 0
 	}
-	return nil
+	return e.node, c.seq - e.seq
 }
 
 func (c *lruCache) Has(key []byte) bool {
@@ -93,25 +145,51 @@ func (c *lruCache) Has(key []byte) bool {
 }
 
 func (c *lruCache) Len() int {
-	return c.ll.Len()
+	return len(c.dict)
 }
 
 func (c *lruCache) Remove(key []byte) Node {
-	keyS := string(key)
-	if elem, exists := c.dict[keyS]; exists {
-		return c.removeWithKey(elem, keyS)
+	e, exists := c.dict[string(key)]
+	if !exists {
+		return nil
 	}
-	return nil
+	delete(c.dict, e.key)
+	c.unlink(e)
+	c.free.give()
+	return e.node
 }
 
-func (c *lruCache) remove(e *list.Element) Node {
-	removed := c.ll.Remove(e).(Node)
-	delete(c.dict, ibytes.UnsafeBytesToStr(removed.GetKey()))
-	return removed
+func (c *lruCache) pushFront(e *entry) {
+	e.prev, e.next = nil, c.head
+	if c.head != nil {
+		c.head.prev = e
+	}
+	c.head = e
+	c.seq++
+	e.seq = c.seq
+	if c.tail == nil {
+		c.tail = e
+	}
 }
 
-func (c *lruCache) removeWithKey(e *list.Element, key string) Node {
-	removed := c.ll.Remove(e).(Node)
-	delete(c.dict, key)
-	return removed
+func (c *lruCache) unlink(e *entry) {
+	if e.prev != nil {
+		e.prev.next = e.next
+	} else {
+		c.head = e.next
+	}
+	if e.next != nil {
+		e.next.prev = e.prev
+	} else {
+		c.tail = e.prev
+	}
+	e.prev, e.next = nil, nil
+}
+
+func (c *lruCache) moveToFront(e *entry) {
+	if c.head == e {
+		return
+	}
+	c.unlink(e)
+	c.pushFront(e)
 }

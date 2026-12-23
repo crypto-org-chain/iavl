@@ -1,6 +1,7 @@
 package iavl
 
 import (
+	"bytes"
 	"errors"
 	"fmt"
 	"math/rand"
@@ -13,6 +14,7 @@ import (
 	"github.com/golang/mock/gomock"
 	"github.com/stretchr/testify/require"
 
+	"github.com/cosmos/iavl/cache"
 	dbm "github.com/cosmos/iavl/db"
 	"github.com/cosmos/iavl/mock"
 )
@@ -632,5 +634,150 @@ func TestNodeDB_ReadAfterFastNodeSetAndEvict(t *testing.T) {
 				"iteration %d, key %s: expected new, got %s (stale cache)", i, key, got,
 			)
 		}
+	}
+}
+
+type addHookCache struct {
+	cache.Cache
+	beforeAdd func()
+}
+
+func (c *addHookCache) Add(node cache.Node) cache.Node {
+	c.beforeAdd()
+	return c.Cache.Add(node)
+}
+
+func newSavedNodeDB(t *testing.T) (ndb *nodeDB, db *iteratorHookDB, rootKey []byte) {
+	t.Helper()
+	db = &iteratorHookDB{DB: dbm.NewMemDB()}
+	tree := NewMutableTree(db, 0, false, NewNopLogger())
+	_, err := tree.Set([]byte("k"), []byte("v"))
+	require.NoError(t, err)
+	_, _, err = tree.SaveVersion()
+	require.NoError(t, err)
+	return newNodeDB(db, 16, DefaultOptions(), NewNopLogger()), db, tree.root.GetKey()
+}
+
+func TestGetNodeMissBlocksWriters(t *testing.T) {
+	ndb, db, rootKey := newSavedNodeDB(t)
+	var checked []string
+	requireLocked := func(step string) {
+		checked = append(checked, step)
+		if ndb.mtx.TryLock() {
+			ndb.mtx.Unlock()
+			t.Errorf("a writer can take ndb.mtx before the %s", step)
+		}
+	}
+	beforeGet := func() { requireLocked("db read") }
+	db.beforeGet.Store(&beforeGet)
+	ndb.nodeCache = &addHookCache{Cache: ndb.nodeCache, beforeAdd: func() { requireLocked("cache Add") }}
+
+	_, err := ndb.GetNode(rootKey)
+	require.NoError(t, err)
+	require.Equal(t, []string{"db read", "cache Add"}, checked)
+}
+
+func TestGetNodeHitDoesNotWaitForWriter(t *testing.T) {
+	ndb, _, rootKey := newSavedNodeDB(t)
+	want, err := ndb.GetNode(rootKey)
+	require.NoError(t, err)
+
+	ndb.mtx.Lock()
+	defer ndb.mtx.Unlock()
+	got := make(chan *Node, 1)
+	go func() {
+		node, _ := ndb.GetNode(rootKey)
+		got <- node
+	}()
+	select {
+	case node := <-got:
+		require.Same(t, want, node)
+	case <-time.After(10 * time.Second):
+		t.Fatal("a GetNode cache hit waits for ndb.mtx")
+	}
+}
+
+func TestGetNodeConcurrentWithSaveAndPrune(t *testing.T) {
+	const keySpace, setsPerVersion, readers = 5000, 200, 4
+	for _, asyncPruning := range []bool{false, true} {
+		t.Run(fmt.Sprintf("async pruning %t", asyncPruning), func(t *testing.T) {
+			// The cache holds far fewer nodes than the tree, so readers keep evicting and reloading.
+			tree := NewMutableTree(dbm.NewMemDB(), 1024, false, NewNopLogger(), AsyncPruningOption(asyncPruning))
+			defer tree.Close()
+			r := rand.New(rand.NewSource(1))
+			saveVersion := func() int64 {
+				for i := 0; i < setsPerVersion; i++ {
+					k := []byte(strconv.Itoa(r.Intn(keySpace)))
+					_, err := tree.Set(k, k)
+					require.NoError(t, err)
+				}
+				_, v, err := tree.SaveVersion()
+				require.NoError(t, err)
+				return v
+			}
+			var readVersion int64
+			for i := 0; i < 20; i++ {
+				readVersion = saveVersion()
+			}
+
+			// Pruning stays below readVersion, so every node reachable from it stays in the db.
+			itree, err := tree.GetImmutable(readVersion)
+			require.NoError(t, err)
+			wantHash := map[string][]byte{}
+			var collect func(n *Node)
+			collect = func(n *Node) {
+				wantHash[string(n.GetKey())] = n.hash
+				if n.isLeaf() {
+					return
+				}
+				left, err := n.getLeftNode(itree)
+				require.NoError(t, err)
+				collect(left)
+				right, err := n.getRightNode(itree)
+				require.NoError(t, err)
+				collect(right)
+			}
+			collect(itree.root)
+
+			stop := make(chan struct{})
+			errCh := make(chan error, readers)
+			var wg sync.WaitGroup
+			stopReaders := sync.OnceFunc(func() { close(stop); wg.Wait() })
+			defer stopReaders()
+			for w := 0; w < readers; w++ {
+				wg.Add(1)
+				go func() {
+					defer wg.Done()
+					for {
+						for key, hash := range wantHash {
+							select {
+							case <-stop:
+								return
+							default:
+							}
+							node, err := tree.ndb.GetNode([]byte(key))
+							if err != nil {
+								errCh <- err
+								return
+							}
+							if !bytes.Equal(hash, node.hash) {
+								errCh <- fmt.Errorf("node %x: hash %x, want %x", key, node.hash, hash)
+								return
+							}
+						}
+					}
+				}()
+			}
+
+			for v := int64(1); v < readVersion; v++ {
+				saveVersion()
+				require.NoError(t, tree.DeleteVersionsTo(v))
+			}
+			stopReaders()
+			close(errCh)
+			for err := range errCh {
+				require.NoError(t, err)
+			}
+		})
 	}
 }

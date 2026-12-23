@@ -45,6 +45,11 @@ const (
 
 var _ cache.Node = (*testNode)(nil)
 
+var constructors = map[string]func(maxElementCount int) cache.Cache{
+	"lru":     cache.New,
+	"sharded": cache.NewSharded,
+}
+
 var testNodes = []cache.Node{
 	&testNode{
 		key: []byte(fmt.Sprintf("%s%d", testKey, 1)),
@@ -148,32 +153,33 @@ func Test_Cache_Add(t *testing.T) {
 		},
 	}
 
-	for name, tc := range testcases {
-		t.Run(name, func(t *testing.T) {
-			cache := cache.New(tc.cacheMax)
+	for ctorName, newCache := range constructors {
+		for name, tc := range testcases {
+			t.Run(ctorName+"/"+name, func(t *testing.T) {
+				cache := newCache(tc.cacheMax)
 
-			expectedCurSize := 0
+				expectedCurSize := 0
 
-			for _, op := range tc.cacheOps {
+				for _, op := range tc.cacheOps {
 
-				actualResult := cache.Add(testNodes[op.testNodexIdx])
+					actualResult := cache.Add(testNodes[op.testNodexIdx])
 
-				expectedResult := op.expectedResult
+					expectedResult := op.expectedResult
 
-				if expectedResult == noneRemoved {
-					require.Nil(t, actualResult)
-					expectedCurSize++
-				} else {
-					require.NotNil(t, actualResult)
+					if expectedResult == noneRemoved {
+						require.Nil(t, actualResult)
+						expectedCurSize++
+					} else {
+						require.NotNil(t, actualResult)
 
-					// Here, op.expectedResult represents the index of the removed node in tc.cacheOps
-					require.Equal(t, testNodes[int(op.expectedResult)], actualResult)
+						require.Equal(t, testNodes[int(op.expectedResult)], actualResult)
+					}
+					require.Equal(t, expectedCurSize, cache.Len())
 				}
-				require.Equal(t, expectedCurSize, cache.Len())
-			}
 
-			validateCacheContentsAfterTest(t, tc, cache)
-		})
+				validateCacheContentsAfterTest(t, tc, cache)
+			})
+		}
 	}
 }
 
@@ -257,36 +263,37 @@ func Test_Cache_Remove(t *testing.T) {
 		},
 	}
 
-	for name, tc := range testcases {
-		t.Run(name, func(t *testing.T) {
-			cache := cache.New(tc.cacheMax)
+	for ctorName, newCache := range constructors {
+		for name, tc := range testcases {
+			t.Run(ctorName+"/"+name, func(t *testing.T) {
+				cache := newCache(tc.cacheMax)
 
-			if tc.setup != nil {
-				tc.setup(cache)
-			}
-
-			expectedCurSize := cache.Len()
-
-			for _, op := range tc.cacheOps {
-
-				actualResult := cache.Remove(testNodes[op.testNodexIdx].GetKey())
-
-				expectedResult := op.expectedResult
-
-				if expectedResult == noneRemoved {
-					require.Nil(t, actualResult)
-				} else {
-					expectedCurSize--
-					require.NotNil(t, actualResult)
-
-					// Here, op.expectedResult represents the index of the removed node in tc.cacheOps
-					require.Equal(t, testNodes[int(op.expectedResult)], actualResult)
+				if tc.setup != nil {
+					tc.setup(cache)
 				}
-				require.Equal(t, expectedCurSize, cache.Len())
-			}
 
-			validateCacheContentsAfterTest(t, tc, cache)
-		})
+				expectedCurSize := cache.Len()
+
+				for _, op := range tc.cacheOps {
+
+					actualResult := cache.Remove(testNodes[op.testNodexIdx].GetKey())
+
+					expectedResult := op.expectedResult
+
+					if expectedResult == noneRemoved {
+						require.Nil(t, actualResult)
+					} else {
+						expectedCurSize--
+						require.NotNil(t, actualResult)
+
+						require.Equal(t, testNodes[int(op.expectedResult)], actualResult)
+					}
+					require.Equal(t, expectedCurSize, cache.Len())
+				}
+
+				validateCacheContentsAfterTest(t, tc, cache)
+			})
+		}
 	}
 }
 

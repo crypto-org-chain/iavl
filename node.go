@@ -11,6 +11,7 @@ import (
 	"fmt"
 	"io"
 	"math"
+	"sync"
 
 	"github.com/cosmos/iavl/cache"
 
@@ -31,17 +32,28 @@ type NodeKey struct {
 	nonce   uint32
 }
 
+const nodeKeySize = 12
+
 // GetKey returns a byte slice of the NodeKey.
 func (nk *NodeKey) GetKey() []byte {
-	b := make([]byte, 12)
+	b := make([]byte, nodeKeySize)
+	nk.writeKey(b)
+	return b
+}
+
+func (nk *NodeKey) writeKey(b []byte) {
 	binary.BigEndian.PutUint64(b, uint64(nk.version)) // nolint:gosec // false positive
 	binary.BigEndian.PutUint32(b[8:], nk.nonce)
-	return b
 }
 
 // GetNodeKey returns a NodeKey from a byte slice.
 func GetNodeKey(key []byte) *NodeKey {
-	return &NodeKey{
+	nk := decodeNodeKey(key)
+	return &nk
+}
+
+func decodeNodeKey(key []byte) NodeKey {
+	return NodeKey{
 		version: int64(binary.BigEndian.Uint64(key)), // nolint:gosec // false positive
 		nonce:   binary.BigEndian.Uint32(key[8:]),
 	}
@@ -49,10 +61,7 @@ func GetNodeKey(key []byte) *NodeKey {
 
 // GetRootKey returns a byte slice of the root node key for the given version.
 func GetRootKey(version int64) []byte {
-	b := make([]byte, 12)
-	binary.BigEndian.PutUint64(b, uint64(version)) // nolint:gosec // false positive
-	binary.BigEndian.PutUint32(b[8:], 1)
-	return b
+	return (&NodeKey{version: version, nonce: 1}).GetKey()
 }
 
 // Node represents a node in a Tree.
@@ -119,12 +128,16 @@ func MakeNode(nk, buf []byte) (*Node, error) {
 	}
 	buf = buf[n:]
 
-	node := &Node{
-		subtreeHeight: height8,
-		size:          size,
-		nodeKey:       GetNodeKey(nk),
-		key:           key,
+	// One allocation holds the node and its key, since both live exactly as long as each other.
+	alloc := &struct {
+		node Node
+		nk   NodeKey
+	}{
+		node: Node{subtreeHeight: height8, size: size, key: key},
+		nk:   decodeNodeKey(nk),
 	}
+	node := &alloc.node
+	node.nodeKey = &alloc.nk
 
 	// Read node body.
 	if node.isLeaf() {
@@ -151,60 +164,40 @@ func MakeNode(nk, buf []byte) (*Node, error) {
 			return nil, errors.New("invalid mode")
 		}
 
-		if mode&ModeLegacyLeftNode != 0 { // legacy leftNodeKey
-			node.leftNodeKey, n, err = encoding.DecodeBytes(buf)
-			if err != nil {
-				return nil, fmt.Errorf("decoding legacy node.leftNodeKey, %w", err)
-			}
-			buf = buf[n:]
-		} else {
-			var (
-				leftNodeKey NodeKey
-				nonce       int64
-			)
-			leftNodeKey.version, n, err = encoding.DecodeVarint(buf)
-			if err != nil {
-				return nil, fmt.Errorf("decoding node.leftNodeKey.version, %w", err)
-			}
-			buf = buf[n:]
-			nonce, n, err = encoding.DecodeVarint(buf)
-			if err != nil {
-				return nil, fmt.Errorf("decoding node.leftNodeKey.nonce, %w", err)
-			}
-			buf = buf[n:]
-			leftNodeKey.nonce = uint32(nonce) // nolint:gosec // false positive
-			if nonce != int64(leftNodeKey.nonce) {
-				return nil, errors.New("invalid leftNodeKey.nonce, out of int32 range")
-			}
-			node.leftNodeKey = leftNodeKey.GetKey()
+		// Both child keys share one buffer; the left is capped so an append to it cannot overwrite the right.
+		childKeys := make([]byte, 2*nodeKeySize)
+		node.leftNodeKey, n, err = decodeChildKey(buf, childKeys[:nodeKeySize:nodeKeySize], mode&ModeLegacyLeftNode != 0)
+		if err != nil {
+			return nil, fmt.Errorf("decoding node.leftNodeKey, %w", err)
 		}
-		if mode&ModeLegacyRightNode != 0 { // legacy rightNodeKey
-			node.rightNodeKey, _, err = encoding.DecodeBytes(buf)
-			if err != nil {
-				return nil, fmt.Errorf("decoding legacy node.rightNodeKey, %w", err)
-			}
-		} else {
-			var (
-				rightNodeKey NodeKey
-				nonce        int64
-			)
-			rightNodeKey.version, n, err = encoding.DecodeVarint(buf)
-			if err != nil {
-				return nil, fmt.Errorf("decoding node.rightNodeKey.version, %w", err)
-			}
-			buf = buf[n:]
-			nonce, _, err = encoding.DecodeVarint(buf)
-			if err != nil {
-				return nil, fmt.Errorf("decoding node.rightNodeKey.nonce, %w", err)
-			}
-			rightNodeKey.nonce = uint32(nonce) // nolint:gosec // false positive
-			if nonce != int64(rightNodeKey.nonce) {
-				return nil, errors.New("invalid rightNodeKey.nonce, out of int32 range")
-			}
-			node.rightNodeKey = rightNodeKey.GetKey()
+		buf = buf[n:]
+		node.rightNodeKey, _, err = decodeChildKey(buf, childKeys[nodeKeySize:], mode&ModeLegacyRightNode != 0)
+		if err != nil {
+			return nil, fmt.Errorf("decoding node.rightNodeKey, %w", err)
 		}
 	}
 	return node, nil
+}
+
+// decodeChildKey returns the child's key and the bytes read from buf. A legacy key aliases buf; a new-format key is written to dst.
+func decodeChildKey(buf, dst []byte, legacy bool) ([]byte, int, error) {
+	if legacy {
+		return encoding.DecodeBytes(buf)
+	}
+	version, n, err := encoding.DecodeVarint(buf)
+	if err != nil {
+		return nil, 0, fmt.Errorf("decoding version, %w", err)
+	}
+	nonce, m, err := encoding.DecodeVarint(buf[n:])
+	if err != nil {
+		return nil, 0, fmt.Errorf("decoding nonce, %w", err)
+	}
+	nk := NodeKey{version: version, nonce: uint32(nonce)} // nolint:gosec // range checked below
+	if nonce != int64(nk.nonce) {
+		return nil, 0, errors.New("invalid nonce, out of uint32 range")
+	}
+	nk.writeKey(dst)
+	return dst, n + m, nil
 }
 
 // MakeLegacyNode constructs a legacy *Node from an encoded byte slice.
@@ -420,13 +413,11 @@ func (node *Node) _hash(version int64) []byte {
 	if node.hash != nil {
 		return node.hash
 	}
-
-	h := sha256.New()
-	if err := node.writeHashBytes(h, version); err != nil {
+	hash, err := node.computeHash(version)
+	if err != nil {
 		return nil
 	}
-	node.hash = h.Sum(nil)
-
+	node.hash = hash
 	return node.hash
 }
 
@@ -442,15 +433,31 @@ func (node *Node) hashWithCount(version int64) []byte {
 		return node.hash
 	}
 
-	h := sha256.New()
-	if err := node.writeHashBytesRecursively(h, version); err != nil {
-		// writeHashBytesRecursively doesn't return an error unless h.Write does,
-		// and hash.Hash.Write doesn't.
+	if !node.isLeaf() {
+		node.leftNode.hashWithCount(version)
+		node.rightNode.hashWithCount(version)
+	}
+	hash, err := node.computeHash(version)
+	if err != nil {
+		// computeHash fails only when an inner node misses a child, which a built tree never has.
 		panic(err)
 	}
-	node.hash = h.Sum(nil)
-
+	node.hash = hash
 	return node.hash
+}
+
+// Separate from bufPool, whose buffers can grow to the size of a value; these hold a value only as its hash.
+var hashBufPool = sync.Pool{New: func() any { return new(bytes.Buffer) }}
+
+func (node *Node) computeHash(version int64) ([]byte, error) {
+	buf := hashBufPool.Get().(*bytes.Buffer)
+	defer hashBufPool.Put(buf)
+	buf.Reset()
+	if err := node.writeHashBytes(buf, version); err != nil {
+		return nil, err
+	}
+	sum := sha256.Sum256(buf.Bytes())
+	return sum[:], nil
 }
 
 // validate validates the node contents
@@ -538,15 +545,6 @@ func (node *Node) writeHashBytes(w io.Writer, version int64) error {
 	}
 
 	return nil
-}
-
-// writeHashBytesRecursively writes the node's hash to the given io.Writer.
-// This function has the side-effect of calling hashWithCount.
-// It only returns an error if w.Write fails.
-func (node *Node) writeHashBytesRecursively(w io.Writer, version int64) error {
-	node.leftNode.hashWithCount(version)
-	node.rightNode.hashWithCount(version)
-	return node.writeHashBytes(w, version)
 }
 
 func (node *Node) encodedSize() int {
