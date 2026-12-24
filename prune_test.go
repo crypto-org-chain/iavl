@@ -26,14 +26,9 @@ func (s *PruneTestSuite) newTree(db dbm.DB, options ...Option) {
 	s.Require().NoError(err)
 }
 
-// save commits one version that sets the given keys to values unique to that version.
+// save sets the given keys to a value unique to the version it saves.
 func (s *PruneTestSuite) save(keys ...string) {
-	for _, key := range keys {
-		_, err := s.tree.Set([]byte(key), []byte(fmt.Sprintf("%s-%d", key, s.tree.WorkingVersion())))
-		s.Require().NoError(err)
-	}
-	_, _, err := s.tree.SaveVersion()
-	s.Require().NoError(err)
+	saveKeys(s.T(), s.tree, fmt.Sprint(s.tree.WorkingVersion()), keys...)
 }
 
 func (s *PruneTestSuite) TestSharedNodeKeepsKey() {

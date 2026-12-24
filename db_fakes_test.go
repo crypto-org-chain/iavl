@@ -27,6 +27,17 @@ func writeContents(t *testing.T, db dbm.DB, contents map[string]string) {
 	require.NoError(t, batch.Write())
 }
 
+// saveKeys saves one version that sets every key to value.
+func saveKeys(t *testing.T, tree *MutableTree, value string, keys ...string) {
+	t.Helper()
+	for _, key := range keys {
+		_, err := tree.Set([]byte(key), []byte(value))
+		require.NoError(t, err)
+	}
+	_, _, err := tree.SaveVersion()
+	require.NoError(t, err)
+}
+
 var errWriteFailed = errors.New("write failed")
 
 type failingWriteDB struct{ dbm.DB }

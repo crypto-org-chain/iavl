@@ -1357,28 +1357,20 @@ func TestUpgradeStorageToFast_OlderVersionLoaded(t *testing.T) {
 
 func TestUpgradeStorageToFast_LabeledVersionSavedAgain(t *testing.T) {
 	db := dbm.NewMemDB()
-	key := []byte("a")
-	save := func(tree *MutableTree, value string) {
-		_, err := tree.Set(key, []byte(value))
-		require.NoError(t, err)
-		_, _, err = tree.SaveVersion()
-		require.NoError(t, err)
-	}
-
 	tree := NewMutableTree(db, 0, false, NewNopLogger())
-	save(tree, "1")
-	save(tree, "2")
+	saveKeys(t, tree, "1", "a")
+	saveKeys(t, tree, "2", "a")
 
 	// Without the fast storage upgrade, version 2 is replaced and the fast node still holds the old value.
 	tree = NewMutableTree(db, 0, true, NewNopLogger())
 	require.NoError(t, tree.LoadVersionForOverwriting(1))
-	save(tree, "new 2")
+	saveKeys(t, tree, "new 2", "a")
 
 	tree = NewMutableTree(db, 0, false, NewNopLogger())
 	version, err := tree.Load()
 	require.NoError(t, err)
 	require.Equal(t, int64(2), version)
-	value, err := tree.Get(key)
+	value, err := tree.Get([]byte("a"))
 	require.NoError(t, err)
 	require.Equal(t, "new 2", string(value))
 }
@@ -2006,17 +1998,11 @@ func TestSavedVersionReadsDuringWrites(t *testing.T) {
 
 func TestLoadVersionForOverwriting_DropsCachedFastNodes(t *testing.T) {
 	tree := NewMutableTree(reusedBufferDB{dbm.NewMemDB()}, 100, false, NewNopLogger())
-	save := func(key, value string) {
-		_, err := tree.Set([]byte(key), []byte(value))
-		require.NoError(t, err)
-		_, _, err = tree.SaveVersion()
-		require.NoError(t, err)
-	}
-	save("a", "old")
-	save("a", "rolled back")
+	saveKeys(t, tree, "old", "a")
+	saveKeys(t, tree, "rolled back", "a")
 
 	require.NoError(t, tree.LoadVersionForOverwriting(1))
-	save("b", "b") // reuses the version number of the cached fast node
+	saveKeys(t, tree, "b", "b") // reuses the version number of the cached fast node
 
 	value, err := tree.Get([]byte("a"))
 	require.NoError(t, err)
@@ -2031,8 +2017,8 @@ func TestLoadVersionForOverwriting_IteratorError(t *testing.T) {
 		versions   []int
 		content    map[string]string
 	}{
-		{"nodes", nodeKeyFormat.Prefix(), 4, []int{1, 2, 3, 4}, map[string]string{"a": "a", "b": "b"}},
-		{"fast nodes", fastKeyFormat.Key(), 4, []int{1, 2, 3, 4}, map[string]string{"a": "a", "b": "b"}},
+		{"nodes", nodeKeyFormat.Prefix(), 4, []int{1, 2, 3, 4}, map[string]string{"a": "1", "b": "1"}},
+		{"fast nodes", fastKeyFormat.Key(), 4, []int{1, 2, 3, 4}, map[string]string{"a": "1", "b": "1"}},
 		{"legacy roots", legacyRootKeyFormat.Key(), 1, []int{1}, map[string]string{}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -2044,8 +2030,8 @@ func TestLoadVersionForOverwriting_IteratorError(t *testing.T) {
 			tree := NewMutableTree(db, 0, false, NewNopLogger())
 			_, err := tree.Load()
 			require.NoError(t, err)
-			saveKeys(t, tree, "a", "b")
-			saveKeys(t, tree, "c", "d")
+			saveKeys(t, tree, "1", "a", "b")
+			saveKeys(t, tree, "2", "c", "d")
 
 			db.failPrefix = tc.failPrefix
 			require.ErrorIs(t, tree.LoadVersionForOverwriting(tc.target), errFailedIterator)

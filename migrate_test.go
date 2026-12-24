@@ -264,13 +264,9 @@ func (s *LegacyRollbackTestSuite) TestInterruptedRollback() {
 
 	saveVersions := func(tree *MutableTree, keys ...string) {
 		for _, key := range keys {
-			_, err := tree.Set([]byte(key), []byte(key))
-			s.Require().NoError(err)
-			_, _, err = tree.SaveVersion()
-			s.Require().NoError(err)
+			saveKeys(s.T(), tree, key, key)
 		}
-		_, _, err := tree.SaveVersion() // a version without changes
-		s.Require().NoError(err)
+		saveKeys(s.T(), tree, "") // a version without changes
 	}
 	middle := func(versions []int) int { return versions[len(versions)/3] }
 	countLegacyRoots := func(contents map[string]string) (count int) {

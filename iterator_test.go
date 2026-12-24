@@ -89,22 +89,13 @@ func TestUnsavedFastIterator_NewIterator_NilAdditions_Failure(t *testing.T) {
 func treeWithMissingNode(t *testing.T) *MutableTree {
 	db := dbm.NewMemDB()
 	tree := NewMutableTree(db, 0, true, NewNopLogger())
-	saveKeys(t, tree, "a", "b", "c", "d")
+	saveKeys(t, tree, "1", "a", "b", "c", "d")
 	require.NoError(t, db.Delete(tree.ndb.nodeKey(tree.root.rightNodeKey)))
 
 	reopened := NewMutableTree(db, 0, true, NewNopLogger())
 	_, err := reopened.Load()
 	require.NoError(t, err)
 	return reopened
-}
-
-func saveKeys(t *testing.T, tree *MutableTree, keys ...string) {
-	for _, key := range keys {
-		_, err := tree.Set([]byte(key), []byte(key))
-		require.NoError(t, err)
-	}
-	_, _, err := tree.SaveVersion()
-	require.NoError(t, err)
 }
 
 func TestIterator_MissingNode(t *testing.T) {
@@ -127,7 +118,7 @@ func TestIterator_MissingNode(t *testing.T) {
 func TestIterator_UnreadableFastNode(t *testing.T) {
 	db := dbm.NewMemDB()
 	tree := NewMutableTree(db, 0, false, NewNopLogger())
-	saveKeys(t, tree, "a", "b", "c", "d")
+	saveKeys(t, tree, "1", "a", "b", "c", "d")
 	require.NoError(t, db.Set(tree.ndb.fastNodeKey([]byte("b")), []byte{0xff}))
 	_, err := tree.Set([]byte("e"), []byte("e"))
 	require.NoError(t, err)
