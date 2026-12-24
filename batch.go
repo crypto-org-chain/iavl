@@ -1,6 +1,7 @@
 package iavl
 
 import (
+	"fmt"
 	"sync"
 
 	dbm "github.com/cosmos/iavl/db"
@@ -28,20 +29,43 @@ func NewBatchWithFlusher(db dbm.DB, flushThreshold int) *BatchWithFlusher {
 	}
 }
 
-// estimateSizeAfterSetting estimates the batch's size after setting a key / value
-func (b *BatchWithFlusher) estimateSizeAfterSetting(key []byte, value []byte) (int, error) {
+// batchOp needs a non-nil value unless isDelete is set.
+type batchOp struct {
+	key      []byte
+	value    []byte
+	isDelete bool
+}
+
+func deleteOp(key []byte) batchOp {
+	return batchOp{key: key, isDelete: true}
+}
+
+// flushIfExceeding flushes the batch if adding size bytes takes it over flushThreshold. The caller must hold mtx.
+func (b *BatchWithFlusher) flushIfExceeding(size int) error {
 	currentSize, err := b.batch.GetByteSize()
 	if err != nil {
-		return 0, err
+		return err
 	}
 	// for some batch implementation, when adding a key / value,
 	// the batch size could gain more than the total size of key and value,
 	// https://github.com/syndtr/goleveldb/blob/64ee5596c38af10edb6d93e1327b3ed1739747c7/leveldb/batch.go#L98
+	// we add 100 here just to over-account for that overhead.
+	if currentSize+size+100 <= b.flushThreshold {
+		return nil
+	}
+	return b.flush(dbm.Batch.Write)
+}
 
-	// we add 100 here just to over-account for that overhead
-	// since estimateSizeAfterSetting is only used to check if we exceed the threshold when setting a key / value
-	// this means we only over-account for the last key / value
-	return currentSize + len(key) + len(value) + 100, nil
+// flush replaces the batch once write has written it. The caller must hold mtx.
+func (b *BatchWithFlusher) flush(write func(dbm.Batch) error) error {
+	if err := write(b.batch); err != nil {
+		return err
+	}
+	if err := b.batch.Close(); err != nil {
+		return err
+	}
+	b.batch = b.db.NewBatchWithSize(b.flushThreshold)
+	return nil
 }
 
 // Set sets value at the given key to the db.
@@ -52,16 +76,8 @@ func (b *BatchWithFlusher) Set(key, value []byte) error {
 	b.mtx.Lock()
 	defer b.mtx.Unlock()
 
-	batchSizeAfter, err := b.estimateSizeAfterSetting(key, value)
-	if err != nil {
+	if err := b.flushIfExceeding(len(key) + len(value)); err != nil {
 		return err
-	}
-	if batchSizeAfter > b.flushThreshold {
-		b.mtx.Unlock()
-		if err := b.Write(); err != nil {
-			return err
-		}
-		b.mtx.Lock()
 	}
 	return b.batch.Set(key, value)
 }
@@ -74,46 +90,53 @@ func (b *BatchWithFlusher) Delete(key []byte) error {
 	b.mtx.Lock()
 	defer b.mtx.Unlock()
 
-	batchSizeAfter, err := b.estimateSizeAfterSetting(key, []byte{})
-	if err != nil {
+	if err := b.flushIfExceeding(len(key)); err != nil {
 		return err
 	}
-	if batchSizeAfter > b.flushThreshold {
-		b.mtx.Unlock()
-		if err := b.Write(); err != nil {
+	return b.batch.Delete(key)
+}
+
+// apply adds ops in order without a flush between them, even if they take the batch over flushThreshold.
+func (b *BatchWithFlusher) apply(ops ...batchOp) error {
+	b.mtx.Lock()
+	defer b.mtx.Unlock()
+
+	size := 0
+	for _, op := range ops {
+		if !op.isDelete && op.value == nil {
+			return fmt.Errorf("nil value for key %x", op.key)
+		}
+		size += len(op.key) + len(op.value)
+	}
+	if err := b.flushIfExceeding(size); err != nil {
+		return err
+	}
+	for _, op := range ops {
+		var err error
+		if op.isDelete {
+			err = b.batch.Delete(op.key)
+		} else {
+			err = b.batch.Set(op.key, op.value)
+		}
+		if err != nil {
 			return err
 		}
-		b.mtx.Lock()
 	}
-	return b.batch.Delete(key)
+	return nil
 }
 
 func (b *BatchWithFlusher) Write() error {
 	b.mtx.Lock()
 	defer b.mtx.Unlock()
 
-	if err := b.batch.Write(); err != nil {
-		return err
-	}
-	if err := b.batch.Close(); err != nil {
-		return err
-	}
-	b.batch = b.db.NewBatchWithSize(b.flushThreshold)
-	return nil
+	return b.flush(dbm.Batch.Write)
 }
 
 func (b *BatchWithFlusher) WriteSync() error {
 	b.mtx.Lock()
 	defer b.mtx.Unlock()
 
-	if err := b.batch.WriteSync(); err != nil {
-		return err
-	}
-	if err := b.batch.Close(); err != nil {
-		return err
-	}
-	b.batch = b.db.NewBatchWithSize(b.flushThreshold)
-	return nil
+	return b.flush(dbm.Batch.WriteSync)
 }
 
 func (b *BatchWithFlusher) Close() error {

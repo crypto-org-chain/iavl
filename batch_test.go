@@ -2,6 +2,7 @@ package iavl
 
 import (
 	"encoding/binary"
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -68,4 +69,61 @@ func testBatchWithFlusher(t *testing.T, backend string) {
 		itr.Next()
 		keyNonce++
 	}
+}
+
+func TestBatchWithFlusherApply(t *testing.T) {
+	db := dbm.NewMemDB()
+	batch := NewBatchWithFlusher(db, 200)
+	require.NoError(t, batch.Set([]byte("pending"), []byte("1")))
+
+	ops := []batchOp{deleteOp([]byte("pending"))}
+	for i := uint16(0); i < 100; i++ {
+		ops = append(ops, batchOp{key: makeKey(i), value: []byte("value")})
+	}
+	require.NoError(t, batch.apply(ops...))
+
+	pending, err := db.Get([]byte("pending"))
+	require.NoError(t, err)
+	require.Equal(t, []byte("1"), pending)
+	for _, op := range ops[1:] {
+		has, err := db.Has(op.key)
+		require.NoError(t, err)
+		require.False(t, has, "group must not be split")
+	}
+
+	require.NoError(t, batch.Write())
+	for _, op := range ops {
+		value, err := db.Get(op.key)
+		require.NoError(t, err)
+		require.Equal(t, op.value, value)
+	}
+
+	require.Error(t, batch.apply(deleteOp(ops[1].key), batchOp{key: ops[2].key}))
+	require.NoError(t, batch.Write())
+	for _, op := range ops[1:3] {
+		has, err := db.Has(op.key)
+		require.NoError(t, err)
+		require.True(t, has, "a rejected group must not change the batch")
+	}
+}
+
+var errWriteFailed = errors.New("write failed")
+
+type failingWriteDB struct{ dbm.DB }
+
+func (db failingWriteDB) NewBatchWithSize(size int) dbm.Batch {
+	return failingWriteBatch{db.DB.NewBatchWithSize(size)}
+}
+
+type failingWriteBatch struct{ dbm.Batch }
+
+func (failingWriteBatch) Write() error { return errWriteFailed }
+
+func TestBatchWithFlusherFailedFlush(t *testing.T) {
+	batch := NewBatchWithFlusher(failingWriteDB{dbm.NewMemDB()}, 1)
+
+	require.ErrorIs(t, batch.Set([]byte("a"), []byte("1")), errWriteFailed)
+	require.ErrorIs(t, batch.Delete([]byte("a")), errWriteFailed)
+	require.ErrorIs(t, batch.apply(deleteOp([]byte("a"))), errWriteFailed)
+	require.NoError(t, batch.Close())
 }

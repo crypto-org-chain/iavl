@@ -2,6 +2,7 @@ package iavl
 
 import (
 	"fmt"
+	"maps"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -184,11 +185,60 @@ func (s *PruneTestSuite) contents(db dbm.DB) map[string]string {
 	return contents
 }
 
+func (s *PruneTestSuite) restore(db dbm.DB, contents map[string]string) {
+	batch := db.NewBatch()
+	defer batch.Close()
+	for key, value := range contents {
+		s.Require().NoError(batch.Set([]byte(key), []byte(value)))
+	}
+	s.Require().NoError(batch.Write())
+}
+
+func (s *PruneTestSuite) loadLegacy(versions int, options ...Option) {
+	dir, err := createLegacyTree(s.T(), "legacy", versions)
+	s.Require().NoError(err)
+	legacy, err := dbm.NewDB("test", dbType, dir)
+	s.Require().NoError(err)
+	defer legacy.Close()
+
+	db := s.tree.ndb.db
+	s.restore(db, s.contents(legacy))
+	s.newTree(db, 100, options...)
+}
+
+// treeKeys returns the keys the versions need. A root (v, 1) with v <= prunedTo must have moved to (v, 0).
+func (s *PruneTestSuite) treeKeys(ndb *nodeDB, prunedTo int64, versions ...int64) map[string]struct{} {
+	keys := make(map[string]struct{})
+	for _, version := range versions {
+		keys[string(ndb.nodeKey(GetRootKey(version)))] = struct{}{}
+		rootKey, err := ndb.GetRoot(version)
+		s.Require().NoError(err)
+		itr, err := NewNodeIterator(rootKey, ndb)
+		s.Require().NoError(err)
+		for ; itr.Valid(); itr.Next(false) {
+			node := itr.GetNode()
+			if node.isLegacy {
+				keys[string(ndb.legacyNodeKey(node.hash))] = struct{}{}
+				continue
+			}
+			key := *node.nodeKey
+			if key.nonce == 1 && key.version <= prunedTo {
+				key.nonce = 0
+			}
+			keys[string(ndb.nodeKey(key.GetKey()))] = struct{}{}
+		}
+		s.Require().NoError(itr.Error())
+	}
+	return keys
+}
+
 func (s *PruneTestSuite) TestInterruptedPrune() {
 	testCases := []struct {
 		name     string
 		malleate func()
-		pruneTo  int64
+		keep     int64
+		// A rollback leaves legacy nodes of versions that were deleted before it, and no prune finds them.
+		rollbackLeftovers bool
 	}{
 		{
 			name: "root referenced by the latest version",
@@ -196,7 +246,7 @@ func (s *PruneTestSuite) TestInterruptedPrune() {
 				s.save("a")
 				s.save()
 			},
-			pruneTo: 1,
+			keep: 1,
 		},
 		{
 			name: "root referenced by several versions",
@@ -206,7 +256,7 @@ func (s *PruneTestSuite) TestInterruptedPrune() {
 				s.save()
 				s.save()
 			},
-			pruneTo: 2,
+			keep: 2,
 		},
 		{
 			name: "referenced root orphaned later in the same prune",
@@ -216,41 +266,118 @@ func (s *PruneTestSuite) TestInterruptedPrune() {
 				s.save("a")
 				s.save()
 			},
-			pruneTo: 3,
+			keep: 1,
+		},
+		{
+			name: "several nodes orphaned by every version",
+			malleate: func() {
+				s.save("a", "b", "c", "d", "e", "f", "g", "h")
+				s.save("a", "h")
+				s.save("d")
+				s.save()
+				s.save("a", "e")
+			},
+			keep: 1,
+		},
+		{
+			name: "legacy versions",
+			malleate: func() {
+				s.loadLegacy(3, FlushThresholdOption(1))
+				s.save("a", "b")
+				s.save("a")
+				s.save("b")
+			},
+			keep: 1,
+		},
+		{
+			name: "legacy versions rolled back",
+			malleate: func() {
+				s.loadLegacy(12)
+				legacy := s.tree.AvailableVersions()
+				target := int64(legacy[len(legacy)/2-1])
+				s.Require().NoError(s.tree.LoadVersionForOverwriting(target))
+
+				neededOrphans := 0
+				s.Require().NoError(s.tree.ndb.traversePrefix(legacyOrphanKeyFormat.Key(), func(key, _ []byte) error {
+					var from, to int64
+					legacyOrphanKeyFormat.Scan(key, &to, &from)
+					if from <= target && target <= to {
+						neededOrphans++
+					}
+					return nil
+				}))
+				s.Require().NotZero(neededOrphans, "the target must need nodes that a rolled back version orphaned")
+
+				s.newTree(s.tree.ndb.db, 100, FlushThresholdOption(1))
+				s.save("a", "b")
+				s.save("a")
+				s.save("b")
+			},
+			keep:              1,
+			rollbackLeftovers: true,
 		},
 	}
 
 	for _, tc := range testCases {
 		s.Run(tc.name, func() {
-			db := &flushHookDB{DB: dbm.NewMemDB(), onFlush: func() {}}
-			// A threshold of 1 flushes between every two writes, so each flush is a point where a crash can stop the prune.
+			// MemDB iterators block the flushes of a legacy prune.
+			goleveldb, err := dbm.NewDB("test", dbType, s.T().TempDir())
+			s.Require().NoError(err)
+			db := &flushHookDB{DB: goleveldb, onFlush: func() {}}
+			defer db.Close()
+			// A threshold of 1 flushes before every group of writes, so each flush is a point where a crash can stop the prune.
 			s.newTree(db, 100, FlushThresholdOption(1))
 			tc.malleate()
 			latest, hash := s.tree.Version(), s.tree.Hash()
+			pruneTo := latest - tc.keep
 
 			var crashed []map[string]string
 			db.onFlush = func() { crashed = append(crashed, s.contents(db)) }
-			s.Require().NoError(s.tree.DeleteVersionsTo(tc.pruneTo))
+			s.Require().NoError(s.tree.DeleteVersionsTo(pruneTo))
 			pruned := s.contents(db)
 			s.Require().Greater(len(crashed), 1, "the prune must flush partway")
-			for version := int64(1); version <= tc.pruneTo; version++ {
-				s.Require().NotContains(pruned, string(s.tree.ndb.nodeKey(GetRootKey(version))), "version %d must be pruned", version)
+
+			var kept []int64
+			for version := pruneTo + 1; version <= latest; version++ {
+				kept = append(kept, version)
 			}
-
-			for i, contents := range crashed {
-				restarted := dbm.NewMemDB()
-				for key, value := range contents {
-					s.Require().NoError(restarted.Set([]byte(key), []byte(value)))
+			needed := s.treeKeys(NewMutableTree(db, 0, true, NewNopLogger()).ndb, pruneTo, kept...)
+			left := make(map[string]struct{})
+			for key := range pruned {
+				if key[0] != fastKeyFormat.Prefix()[0] && key[0] != metadataKeyFormat.Prefix()[0] {
+					left[key] = struct{}{}
 				}
+			}
+			if tc.rollbackLeftovers {
+				maps.DeleteFunc(left, func(key string, _ struct{}) bool {
+					_, ok := needed[key]
+					return !ok && key[0] == legacyNodeKeyFormat.Prefix()[0]
+				})
+			}
+			s.Require().Equal(needed, left)
 
-				for version := tc.pruneTo + 1; version <= latest; version++ {
-					s.tree = NewMutableTree(restarted, 0, true, NewNopLogger())
-					_, err := s.tree.LoadVersion(version)
-					s.Require().NoError(err, "version %d after flush %d", version, i)
+			for i := range crashed {
+				restarted := dbm.NewMemDB()
+				s.restore(restarted, crashed[i])
+
+				s.tree = NewMutableTree(restarted, 0, true, NewNopLogger())
+				_, err := s.tree.Load()
+				s.Require().NoError(err, "after flush %d", i)
+				legacyLatest, err := s.tree.ndb.getLegacyLatestVersion()
+				s.Require().NoError(err)
+				available := s.tree.AvailableVersions()
+				for _, version := range kept {
+					s.Require().Contains(available, int(version), "after flush %d", i)
+				}
+				for _, version := range available {
+					// Legacy versions other than the latest lose their nodes before their roots.
+					if int64(version) >= legacyLatest {
+						s.treeKeys(s.tree.ndb, pruneTo, int64(version))
+					}
 				}
 				s.Require().Equal(hash, s.tree.Hash())
 
-				s.Require().NoError(s.tree.DeleteVersionsTo(tc.pruneTo))
+				s.Require().NoError(s.tree.DeleteVersionsTo(pruneTo))
 				s.Require().Equal(pruned, s.contents(restarted), "resumed after flush %d", i)
 			}
 		})
