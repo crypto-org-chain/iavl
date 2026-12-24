@@ -238,7 +238,7 @@ func (s *LegacyRollbackTestSuite) write(db dbm.DB, contents map[string]string) {
 	s.Require().NoError(batch.Write())
 }
 
-func (s *LegacyRollbackTestSuite) requireOnlyLegacyNodesOf(ndb *nodeDB, versions []int) {
+func (s *LegacyRollbackTestSuite) requireOnlyNodesOf(ndb *nodeDB, versions []int) {
 	expected := make(map[string]struct{})
 	for _, version := range versions {
 		rootKey, err := ndb.GetRoot(int64(version))
@@ -246,18 +246,18 @@ func (s *LegacyRollbackTestSuite) requireOnlyLegacyNodesOf(ndb *nodeDB, versions
 		itr, err := NewNodeIterator(rootKey, ndb)
 		s.Require().NoError(err)
 		for ; itr.Valid(); itr.Next(false) {
-			if node := itr.GetNode(); node.isLegacy {
-				expected[string(node.hash)] = struct{}{}
-			}
+			expected[string(itr.GetNode().GetKey())] = struct{}{}
 		}
 		s.Require().NoError(itr.Error())
 	}
 
-	nodes, err := ndb.legacyNodes()
+	legacyNodes, err := ndb.legacyNodes()
+	s.Require().NoError(err)
+	nodes, err := ndb.nodes()
 	s.Require().NoError(err)
 	stored := make(map[string]struct{})
-	for _, node := range nodes {
-		stored[string(node.hash)] = struct{}{}
+	for _, node := range append(legacyNodes, nodes...) {
+		stored[string(node.GetKey())] = struct{}{}
 	}
 	s.Require().Equal(expected, stored)
 }
@@ -323,6 +323,27 @@ func (s *LegacyRollbackTestSuite) TestInterruptedRollback() {
 			},
 			target: func([]int) int { return legacyVersion + 1 },
 		},
+		{
+			name: "to a new version, with legacy versions left",
+			malleate: func(db dbm.DB, _ []byte) {
+				tree := s.load(db)
+				saveVersions(tree)
+				saveVersions(tree, "a", "b", "c", "d", "e", "f")
+			},
+			target: func([]int) int { return legacyVersion + 3 },
+		},
+		{
+			name: "to a new version, with the older ones pruned",
+			malleate: func(db dbm.DB, _ []byte) {
+				tree := s.load(db)
+				saveVersions(tree, "a", "b")
+				saveVersions(tree)
+				saveVersions(tree, "c", "d", "e", "f", "g", "h", "i", "j", "k", "l")
+				// the first version left refers to the root of a pruned one
+				s.Require().NoError(tree.DeleteVersionsTo(legacyVersion + 3))
+			},
+			target: func([]int) int { return legacyVersion + 5 },
+		},
 	}
 
 	for _, tc := range testCases {
@@ -367,10 +388,7 @@ func (s *LegacyRollbackTestSuite) TestInterruptedRollback() {
 			tree = s.load(db)
 			s.Require().Equal(int64(target), tree.Version())
 			s.Require().Equal(kept, tree.AvailableVersions())
-			s.requireOnlyLegacyNodesOf(tree.ndb, kept)
-			nodes, err := tree.ndb.nodes()
-			s.Require().NoError(err)
-			s.Require().Empty(nodes)
+			s.requireOnlyNodesOf(tree.ndb, kept)
 
 			legacyRoots := len(versions)
 			for i := range stopped {
@@ -381,10 +399,10 @@ func (s *LegacyRollbackTestSuite) TestInterruptedRollback() {
 				// The first stop after a root is deleted has exactly the nodes of the remaining versions.
 				if roots := countLegacyRoots(stopped[i]); roots < legacyRoots {
 					legacyRoots = roots
-					s.requireOnlyLegacyNodesOf(tree.ndb, tree.AvailableVersions())
+					s.requireOnlyNodesOf(tree.ndb, tree.AvailableVersions())
 				}
 
-				// A plain load fails when the latest version is half deleted, and must not read it wrong.
+				// The fast storage upgrade fails a plain load when the latest version is half deleted. A load must not read it wrong.
 				loaded := dbm.NewMemDB()
 				s.write(loaded, stopped[i])
 				loadedTree := NewMutableTree(loaded, 0, false, NewNopLogger())
@@ -402,7 +420,7 @@ func (s *LegacyRollbackTestSuite) TestInterruptedRollback() {
 
 			saveVersions(tree, "a", "b")
 			s.Require().NoError(tree.DeleteVersionsTo(tree.Version() - 1))
-			s.requireOnlyLegacyNodesOf(tree.ndb, []int{int(tree.Version())})
+			s.requireOnlyNodesOf(tree.ndb, []int{int(tree.Version())})
 		})
 	}
 }

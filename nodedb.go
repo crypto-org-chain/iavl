@@ -652,16 +652,15 @@ func (ndb *nodeDB) DeleteVersionsFrom(fromVersion int64) error {
 		}
 	}
 
-	// Delete the nodes for new format
-	firstNodeVersion := fromVersion
 	if legacyLatestVersion >= fromVersion-1 {
-		// No new format version stays. SaveVersion without changes copies the legacy root to a new format node that keeps
-		// the root's own version, which can be older than fromVersion.
-		firstNodeVersion = genesisVersion
+		// A copy of an unchanged legacy root keeps the root's older version and would pass for the latest if it outlived the newer ones.
+		if err := ndb.traverseRange(nodeKeyPrefixFormat.KeyInt64(genesisVersion), nodeKeyPrefixFormat.KeyInt64(fromVersion), func(k, _ []byte) error {
+			return ndb.batch.Delete(k)
+		}); err != nil {
+			return err
+		}
 	}
-	if err := ndb.traverseRange(nodeKeyPrefixFormat.KeyInt64(firstNodeVersion), nodeKeyPrefixFormat.KeyInt64(latest+1), func(k, _ []byte) error {
-		return ndb.batch.Delete(k)
-	}); err != nil {
+	if err := ndb.deleteNodesFrom(fromVersion, latest); err != nil {
 		return err
 	}
 
@@ -675,6 +674,22 @@ func (ndb *nodeDB) DeleteVersionsFrom(fromVersion int64) error {
 	ndb.resetLatestVersion(fromVersion - 1)
 
 	return nil
+}
+
+// deleteNodesFrom deletes the new format nodes from the latest version down, so a crash partway leaves no gap in the versions.
+func (ndb *nodeDB) deleteNodesFrom(fromVersion, latest int64) error {
+	itr, err := ndb.db.ReverseIterator(nodeKeyPrefixFormat.KeyInt64(fromVersion), nodeKeyPrefixFormat.KeyInt64(latest+1))
+	if err != nil {
+		return err
+	}
+	defer itr.Close()
+
+	for ; itr.Valid(); itr.Next() {
+		if err := ndb.batch.Delete(itr.Key()); err != nil {
+			return err
+		}
+	}
+	return itr.Error()
 }
 
 // startPruning starts the pruning process.
