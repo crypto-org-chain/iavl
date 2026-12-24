@@ -255,6 +255,10 @@ func (s *LegacyRollbackTestSuite) requireOnlyNodesOf(ndb *nodeDB, versions []int
 }
 
 func (s *LegacyRollbackTestSuite) TestInterruptedRollback() {
+	if testing.Short() {
+		s.T().Skip("skipping in short mode: copies the whole database on every flush")
+	}
+
 	const legacyVersion = 12
 	nextLegacyRoot := string(legacyRootKeyFormat.Key(int64(legacyVersion + 1)))
 
