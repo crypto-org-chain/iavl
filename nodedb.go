@@ -505,6 +505,7 @@ func (ndb *nodeDB) deleteVersion(version int64, cache *rootkeyCache) error {
 		return err
 	}
 	if bytes.Equal(literalRootKey, nextRootKey) {
+		// The stored value is a node, not a reference: GetRoot returns the key that a reference points to.
 		root, err := ndb.db.Get(ndb.nodeKey(literalRootKey))
 		if err != nil {
 			return err

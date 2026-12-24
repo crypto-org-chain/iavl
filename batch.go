@@ -77,7 +77,7 @@ func (b *BatchWithFlusher) Set(key, value []byte) error {
 }
 
 // Delete delete value at the given key to the db.
-// If the deletion causes the underlying batch size to exceed batchSizeFlushThreshold,
+// If the deletion causes the underlying batch size to exceed flushThreshold,
 // the batch is flushed to disk, cleared, and a new one is created with buffer pre-allocated to threshold.
 // The deletion entry is then added to the batch.
 func (b *BatchWithFlusher) Delete(key []byte) error {
