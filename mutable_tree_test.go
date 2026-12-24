@@ -2108,6 +2108,12 @@ func TestLoadVersionForOverwriting_IteratorError(t *testing.T) {
 			db.failPrefix = nil
 			tree = NewMutableTree(db, 0, false, NewNopLogger())
 			require.NoError(t, tree.LoadVersionForOverwriting(tc.target))
+
+			// Reopen: the retried tree caches its versions, so it can't show what is left on disk.
+			tree = NewMutableTree(db, 0, false, NewNopLogger())
+			version, err := tree.Load()
+			require.NoError(t, err)
+			require.Equal(t, tc.target, version)
 			require.Equal(t, tc.versions, tree.AvailableVersions())
 			content, err := iteratorContent(tree.Iterator(nil, nil, true))
 			require.NoError(t, err)
