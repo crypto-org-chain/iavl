@@ -1490,21 +1490,6 @@ func TestUpgradeStorageToFast_LatestVersionWithoutRoot(t *testing.T) {
 	}
 }
 
-var errFailedGet = errors.New("failed get")
-
-// getFailDB fails the Get of failKey.
-type getFailDB struct {
-	dbm.DB
-	failKey []byte
-}
-
-func (db *getFailDB) Get(key []byte) ([]byte, error) {
-	if db.failKey != nil && bytes.Equal(key, db.failKey) {
-		return nil, errFailedGet
-	}
-	return db.DB.Get(key)
-}
-
 func TestMutableTree_GetImmutableServesLastTwoSavedFromMemory(t *testing.T) {
 	const savedVersions = 3
 	key := []byte("key")
@@ -2037,46 +2022,6 @@ func TestLoadVersionForOverwriting_DropsCachedFastNodes(t *testing.T) {
 	require.NoError(t, err)
 	require.Equal(t, "old", string(value))
 }
-
-var errFailedIterator = errors.New("iterator failed")
-
-// failingIteratorDB has iterators that fail after their first item, for ranges that start with failPrefix.
-type failingIteratorDB struct {
-	dbm.DB
-	failPrefix []byte
-}
-
-func (db *failingIteratorDB) Iterator(start, end []byte) (dbm.Iterator, error) {
-	itr, err := db.DB.Iterator(start, end)
-	if err != nil {
-		return nil, err
-	}
-	return db.wrap(start, itr), nil
-}
-
-func (db *failingIteratorDB) ReverseIterator(start, end []byte) (dbm.Iterator, error) {
-	itr, err := db.DB.ReverseIterator(start, end)
-	if err != nil {
-		return nil, err
-	}
-	return db.wrap(start, itr), nil
-}
-
-func (db *failingIteratorDB) wrap(start []byte, itr dbm.Iterator) dbm.Iterator {
-	if db.failPrefix == nil || !bytes.HasPrefix(start, db.failPrefix) {
-		return itr
-	}
-	return &failingIterator{Iterator: itr}
-}
-
-type failingIterator struct {
-	dbm.Iterator
-	err error
-}
-
-func (itr *failingIterator) Next()        { itr.err = errFailedIterator }
-func (itr *failingIterator) Valid() bool  { return itr.err == nil && itr.Iterator.Valid() }
-func (itr *failingIterator) Error() error { return itr.err }
 
 func TestLoadVersionForOverwriting_IteratorError(t *testing.T) {
 	for _, tc := range []struct {

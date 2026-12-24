@@ -1,7 +1,6 @@
 package iavl
 
 import (
-	"bytes"
 	"fmt"
 	"maps"
 	"testing"
@@ -100,93 +99,6 @@ func (s *PruneTestSuite) TestSharedNodeKeepsKey() {
 	}
 }
 
-type flushHookDB struct {
-	dbm.DB
-	onFlush func()
-}
-
-func (db *flushHookDB) NewBatchWithSize(size int) dbm.Batch {
-	return &flushHookBatch{Batch: db.DB.NewBatchWithSize(size), db: db}
-}
-
-type flushHookBatch struct {
-	dbm.Batch
-	db *flushHookDB
-}
-
-func (b *flushHookBatch) Write() error {
-	if err := b.Batch.Write(); err != nil {
-		return err
-	}
-	b.db.onFlush()
-	return nil
-}
-
-// reusedBufferDB has iterators whose keys and values are only valid until the next Next or Close.
-type reusedBufferDB struct{ dbm.DB }
-
-func (db reusedBufferDB) Iterator(start, end []byte) (dbm.Iterator, error) {
-	itr, err := db.DB.Iterator(start, end)
-	if err != nil {
-		return nil, err
-	}
-	return &reusedBufferIterator{Iterator: itr}, nil
-}
-
-func (db reusedBufferDB) ReverseIterator(start, end []byte) (dbm.Iterator, error) {
-	itr, err := db.DB.ReverseIterator(start, end)
-	if err != nil {
-		return nil, err
-	}
-	return &reusedBufferIterator{Iterator: itr}, nil
-}
-
-type reusedBufferIterator struct {
-	dbm.Iterator
-	lent [][]byte
-}
-
-func (itr *reusedBufferIterator) lend(bz []byte) []byte {
-	bz = bytes.Clone(bz)
-	itr.lent = append(itr.lent, bz)
-	return bz
-}
-
-func (itr *reusedBufferIterator) reclaim() {
-	for _, bz := range itr.lent {
-		clear(bz)
-	}
-	itr.lent = nil
-}
-
-func (itr *reusedBufferIterator) Key() []byte   { return itr.lend(itr.Iterator.Key()) }
-func (itr *reusedBufferIterator) Value() []byte { return itr.lend(itr.Iterator.Value()) }
-
-func (itr *reusedBufferIterator) Next() {
-	itr.reclaim()
-	itr.Iterator.Next()
-}
-
-func (itr *reusedBufferIterator) Close() error {
-	itr.reclaim()
-	return itr.Iterator.Close()
-}
-
-func (s *PruneTestSuite) contents(db dbm.DB) map[string]string {
-	contents, err := iteratorContent(db.Iterator(nil, nil))
-	s.Require().NoError(err)
-	return contents
-}
-
-func (s *PruneTestSuite) restore(db dbm.DB, contents map[string]string) {
-	batch := db.NewBatch()
-	defer batch.Close()
-	for key, value := range contents {
-		s.Require().NoError(batch.Set([]byte(key), []byte(value)))
-	}
-	s.Require().NoError(batch.Write())
-}
-
 func (s *PruneTestSuite) loadLegacy(versions int, options ...Option) {
 	dir, err := createLegacyTree(s.T(), "legacy", versions)
 	s.Require().NoError(err)
@@ -195,7 +107,7 @@ func (s *PruneTestSuite) loadLegacy(versions int, options ...Option) {
 	defer legacy.Close()
 
 	db := s.tree.ndb.db
-	s.restore(db, s.contents(legacy))
+	writeContents(s.T(), db, dbContents(s.T(), legacy))
 	s.newTree(db, options...)
 }
 
@@ -325,9 +237,9 @@ func (s *PruneTestSuite) TestInterruptedPrune() {
 			pruneTo := latest - tc.keep
 
 			var crashed []map[string]string
-			db.onFlush = func() { crashed = append(crashed, s.contents(db)) }
+			db.onFlush = func() { crashed = append(crashed, dbContents(s.T(), db)) }
 			s.Require().NoError(s.tree.DeleteVersionsTo(pruneTo))
-			pruned := s.contents(db)
+			pruned := dbContents(s.T(), db)
 			s.Require().Greater(len(crashed), 1, "the prune must flush partway")
 
 			var kept []int64
@@ -351,7 +263,7 @@ func (s *PruneTestSuite) TestInterruptedPrune() {
 
 			for i := range crashed {
 				restarted := reusedBufferDB{dbm.NewMemDB()}
-				s.restore(restarted, crashed[i])
+				writeContents(s.T(), restarted, crashed[i])
 
 				s.tree = NewMutableTree(restarted, 0, true, NewNopLogger())
 				_, err := s.tree.Load()
@@ -371,7 +283,7 @@ func (s *PruneTestSuite) TestInterruptedPrune() {
 				s.Require().Equal(hash, s.tree.Hash())
 
 				s.Require().NoError(s.tree.DeleteVersionsTo(pruneTo))
-				s.Require().Equal(pruned, s.contents(restarted), "resumed after flush %d", i)
+				s.Require().Equal(pruned, dbContents(s.T(), restarted), "resumed after flush %d", i)
 			}
 		})
 	}

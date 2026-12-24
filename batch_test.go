@@ -2,7 +2,6 @@ package iavl
 
 import (
 	"encoding/binary"
-	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -106,18 +105,6 @@ func TestBatchWithFlusherApply(t *testing.T) {
 		require.True(t, has, "a rejected group must not change the batch")
 	}
 }
-
-var errWriteFailed = errors.New("write failed")
-
-type failingWriteDB struct{ dbm.DB }
-
-func (db failingWriteDB) NewBatchWithSize(size int) dbm.Batch {
-	return failingWriteBatch{db.DB.NewBatchWithSize(size)}
-}
-
-type failingWriteBatch struct{ dbm.Batch }
-
-func (failingWriteBatch) Write() error { return errWriteFailed }
 
 func TestBatchWithFlusherFailedFlush(t *testing.T) {
 	batch := NewBatchWithFlusher(failingWriteDB{dbm.NewMemDB()}, 1)

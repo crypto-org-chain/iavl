@@ -229,15 +229,6 @@ func (s *LegacyRollbackTestSuite) load(db dbm.DB, options ...Option) *MutableTre
 	return tree
 }
 
-func (s *LegacyRollbackTestSuite) write(db dbm.DB, contents map[string]string) {
-	batch := db.NewBatch()
-	defer batch.Close()
-	for key, value := range contents {
-		s.Require().NoError(batch.Set([]byte(key), []byte(value)))
-	}
-	s.Require().NoError(batch.Write())
-}
-
 func (s *LegacyRollbackTestSuite) requireOnlyNodesOf(ndb *nodeDB, versions []int) {
 	contentOf := func(node *Node) string { return fmt.Sprintf("%x=%x", node.key, node.value) }
 	expected := make(map[string]string)
@@ -301,7 +292,7 @@ func (s *LegacyRollbackTestSuite) TestInterruptedRollback() {
 		{
 			name: "empty legacy version",
 			malleate: func(db dbm.DB, _ []byte) {
-				s.write(db, map[string]string{nextLegacyRoot: ""})
+				writeContents(s.T(), db, map[string]string{nextLegacyRoot: ""})
 			},
 			target: middle,
 		},
@@ -317,7 +308,7 @@ func (s *LegacyRollbackTestSuite) TestInterruptedRollback() {
 		{
 			name: "to the latest legacy version, unchanged since an older one",
 			malleate: func(db dbm.DB, root []byte) {
-				s.write(db, map[string]string{nextLegacyRoot: string(root)})
+				writeContents(s.T(), db, map[string]string{nextLegacyRoot: string(root)})
 				tree := s.load(db)
 				saveVersions(tree)
 				saveVersions(tree, "a", "b")
@@ -376,15 +367,12 @@ func (s *LegacyRollbackTestSuite) TestInterruptedRollback() {
 
 			var stopped []map[string]string
 			db.onFlush = func() {
-				contents, err := iteratorContent(db.Iterator(nil, nil))
-				s.Require().NoError(err)
-				stopped = append(stopped, contents)
+				stopped = append(stopped, dbContents(s.T(), db))
 			}
 			s.Require().NoError(tree.LoadVersionForOverwriting(int64(target)))
 			s.Require().Greater(len(stopped), 1, "the rollback must flush partway")
 			db.onFlush = func() {}
-			rolledBack, err := iteratorContent(db.Iterator(nil, nil))
-			s.Require().NoError(err)
+			rolledBack := dbContents(s.T(), db)
 
 			tree = s.load(db)
 			s.Require().Equal(int64(target), tree.Version())
@@ -394,7 +382,7 @@ func (s *LegacyRollbackTestSuite) TestInterruptedRollback() {
 			legacyRoots := len(versions)
 			for i := range stopped {
 				restarted := reusedBufferDB{dbm.NewMemDB()}
-				s.write(restarted, stopped[i])
+				writeContents(s.T(), restarted, stopped[i])
 
 				tree := NewMutableTree(restarted, 0, false, NewNopLogger())
 				// The first stop after a root is deleted has exactly the nodes of the remaining versions.
@@ -405,7 +393,7 @@ func (s *LegacyRollbackTestSuite) TestInterruptedRollback() {
 
 				// The fast storage upgrade fails a plain load when the latest version is half deleted. A load must not read it wrong.
 				loaded := dbm.NewMemDB()
-				s.write(loaded, stopped[i])
+				writeContents(s.T(), loaded, stopped[i])
 				loadedTree := NewMutableTree(loaded, 0, false, NewNopLogger())
 				if version, err := loadedTree.Load(); err == nil {
 					contents, err := iteratorContent(loadedTree.Iterator(nil, nil, true))
@@ -414,8 +402,7 @@ func (s *LegacyRollbackTestSuite) TestInterruptedRollback() {
 				}
 
 				s.Require().NoError(tree.LoadVersionForOverwriting(int64(target)), "stopped after flush %d", i)
-				resumed, err := iteratorContent(restarted.Iterator(nil, nil))
-				s.Require().NoError(err)
+				resumed := dbContents(s.T(), restarted)
 				s.Require().Equal(rolledBack, resumed, "stopped after flush %d", i)
 			}
 
