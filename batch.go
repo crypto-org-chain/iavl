@@ -73,13 +73,7 @@ func (b *BatchWithFlusher) flush(write func(dbm.Batch) error) error {
 // the batch is flushed to disk, cleared, and a new one is created with buffer pre-allocated to threshold.
 // The addition entry is then added to the batch.
 func (b *BatchWithFlusher) Set(key, value []byte) error {
-	b.mtx.Lock()
-	defer b.mtx.Unlock()
-
-	if err := b.flushIfExceeding(len(key) + len(value)); err != nil {
-		return err
-	}
-	return b.batch.Set(key, value)
+	return b.apply(batchOp{key: key, value: value})
 }
 
 // Delete delete value at the given key to the db.
@@ -87,13 +81,7 @@ func (b *BatchWithFlusher) Set(key, value []byte) error {
 // the batch is flushed to disk, cleared, and a new one is created with buffer pre-allocated to threshold.
 // The deletion entry is then added to the batch.
 func (b *BatchWithFlusher) Delete(key []byte) error {
-	b.mtx.Lock()
-	defer b.mtx.Unlock()
-
-	if err := b.flushIfExceeding(len(key)); err != nil {
-		return err
-	}
-	return b.batch.Delete(key)
+	return b.apply(deleteOp(key))
 }
 
 // apply adds ops in order without a flush between them, even if they take the batch over flushThreshold.
