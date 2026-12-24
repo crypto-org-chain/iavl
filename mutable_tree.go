@@ -609,14 +609,11 @@ func (tree *MutableTree) enableFastStorageAndCommitIfNotEnabled() (bool, error) 
 	// downgrade and subsequent re-upgrade, we cannot know for sure which fast nodes have been removed while downgraded,
 	// Therefore, there might exist stale fast nodes on disk. As a result, to avoid persisting the stale state, it might
 	// be worth to delete the fast nodes from disk.
-	fastItr := NewFastIterator(nil, nil, true, tree.ndb)
-	defer fastItr.Close()
-	var deletedFastNodes uint64
-	for ; fastItr.Valid(); fastItr.Next() {
-		deletedFastNodes++
-		if err := tree.ndb.DeleteFastNode(fastItr.Key()); err != nil {
-			return false, err
-		}
+	// They are not decoded, so an unreadable fast node is replaced too.
+	if err := tree.ndb.traverseFastNodes(func(k, _ []byte) error {
+		return tree.ndb.DeleteFastNode(bytes.Clone(k[1:]))
+	}); err != nil {
+		return false, err
 	}
 
 	if err := tree.enableFastStorageAndCommit(); err != nil {

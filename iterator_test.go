@@ -1,6 +1,7 @@
 package iavl
 
 import (
+	"fmt"
 	"math/rand"
 	"sort"
 	"sync"
@@ -84,21 +85,31 @@ func TestUnsavedFastIterator_NewIterator_NilAdditions_Failure(t *testing.T) {
 	})
 }
 
-func TestIterator_MissingNode(t *testing.T) {
+// treeWithMissingNode reopens a tree of the keys a to d, saved as version 1, whose root's right child is gone from the DB.
+func treeWithMissingNode(t *testing.T) *MutableTree {
 	db := dbm.NewMemDB()
 	tree := NewMutableTree(db, 0, true, NewNopLogger())
-	for _, key := range []string{"a", "b", "c", "d"} {
-		_, err := tree.Set([]byte(key), []byte(key))
-		require.NoError(t, err)
-	}
-	_, version, err := tree.SaveVersion()
-	require.NoError(t, err)
+	saveKeys(t, tree, "a", "b", "c", "d")
 	require.NoError(t, db.Delete(tree.ndb.nodeKey(tree.root.rightNodeKey)))
 
 	reopened := NewMutableTree(db, 0, true, NewNopLogger())
-	_, err = reopened.Load()
+	_, err := reopened.Load()
 	require.NoError(t, err)
-	immutable, err := reopened.GetImmutable(version)
+	return reopened
+}
+
+func saveKeys(t *testing.T, tree *MutableTree, keys ...string) {
+	for _, key := range keys {
+		_, err := tree.Set([]byte(key), []byte(key))
+		require.NoError(t, err)
+	}
+	_, _, err := tree.SaveVersion()
+	require.NoError(t, err)
+}
+
+func TestIterator_MissingNode(t *testing.T) {
+	tree := treeWithMissingNode(t)
+	immutable, err := tree.GetImmutable(tree.Version())
 	require.NoError(t, err)
 
 	itr := NewIterator(nil, nil, true, immutable)
@@ -109,8 +120,44 @@ func TestIterator_MissingNode(t *testing.T) {
 	visit := func(_, _ []byte) bool { return false }
 	_, err = immutable.Iterate(visit)
 	require.ErrorIs(t, err, errValueMissing)
-	_, err = reopened.Iterate(visit)
+	_, err = tree.Iterate(visit)
 	require.ErrorIs(t, err, errValueMissing)
+}
+
+func TestIterator_UnreadableFastNode(t *testing.T) {
+	db := dbm.NewMemDB()
+	tree := NewMutableTree(db, 0, false, NewNopLogger())
+	saveKeys(t, tree, "a", "b", "c", "d")
+	require.NoError(t, db.Set(tree.ndb.fastNodeKey([]byte("b")), []byte{0xff}))
+	_, err := tree.Set([]byte("e"), []byte("e"))
+	require.NoError(t, err)
+	immutable, err := tree.GetImmutable(tree.Version())
+	require.NoError(t, err)
+
+	for _, tc := range []struct {
+		name     string
+		iterator func(start, end []byte, ascending bool) (dbm.Iterator, error)
+	}{
+		{"mutable", tree.Iterator},
+		{"immutable", immutable.Iterator},
+	} {
+		for _, ascending := range []bool{true, false} {
+			t.Run(fmt.Sprintf("%s ascending=%t", tc.name, ascending), func(t *testing.T) {
+				content, err := iteratorContent(tc.iterator(nil, nil, ascending))
+				require.Error(t, err)
+				pastUnreadable := []string{"a"}
+				if ascending {
+					pastUnreadable = []string{"c", "d", "e"}
+				}
+				for _, key := range pastUnreadable {
+					require.NotContains(t, content, key)
+				}
+			})
+		}
+	}
+
+	_, err = tree.Iterate(func(_, _ []byte) bool { return false })
+	require.Error(t, err)
 }
 
 func TestIterator_Empty_Invalid(t *testing.T) {

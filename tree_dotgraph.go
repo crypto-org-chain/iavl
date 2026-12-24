@@ -48,9 +48,9 @@ var defaultGraphNodeAttrs = map[string]string{
 func WriteDOTGraph(w io.Writer, tree *ImmutableTree, paths []PathToLeaf) {
 	ctx := &graphContext{}
 
-	// TODO: handle error
+	// TODO: handle errors
 	tree.root.hashWithCount(tree.version + 1)
-	tree.root.traverse(tree, true, func(node *Node) bool {
+	_, _ = tree.root.traverse(tree, true, func(node *Node) bool {
 		graphNode := &graphNode{
 			Attrs: map[string]string{},
 			Hash:  fmt.Sprintf("%x", node.hash),

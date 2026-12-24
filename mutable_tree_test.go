@@ -13,7 +13,6 @@ import (
 
 	"github.com/cosmos/iavl/fastnode"
 
-	"github.com/cosmos/iavl/internal/encoding"
 	iavlrand "github.com/cosmos/iavl/internal/rand"
 	"github.com/cosmos/iavl/mock"
 	"github.com/golang/mock/gomock"
@@ -835,7 +834,7 @@ func TestUpgradeStorageToFast_DbErrorEnableFastStorage_Failure(t *testing.T) {
 	iterMock := mock.NewMockIterator(ctrl)
 	dbMock.EXPECT().Iterator(gomock.Any(), gomock.Any()).Return(iterMock, nil)
 	iterMock.EXPECT().Error()
-	iterMock.EXPECT().Valid().Times(2)
+	iterMock.EXPECT().Valid()
 	iterMock.EXPECT().Close()
 
 	batchMock.EXPECT().Set(gomock.Any(), gomock.Any()).Return(expectedError).Times(1)
@@ -954,28 +953,13 @@ func TestFastStorageReUpgradeProtection_ForceUpgradeFirstTime_NoForceSecondTime_
 	batchMock.EXPECT().Write().Return(nil).Times(1)
 	batchMock.EXPECT().Close().Return(nil).Times(1)
 
-	// iterMock is used to mock the underlying db iterator behing fast iterator
-	// Here, we want to mock the behavior of deleting fast nodes from disk when
-	// force upgrade is detected.
+	// iterMock is the db iterator used to delete the fast nodes from disk when force upgrade is detected.
 	iterMock.EXPECT().Valid().Return(true).Times(1)
-	iterMock.EXPECT().Error().Return(nil).Times(1)
 	iterMock.EXPECT().Key().Return(fastKeyFormat.Key(fastNodeKeyToDelete)).Times(1)
-	// encode value
-	var buf bytes.Buffer
-	testValue := "test_value"
-	buf.Grow(encoding.EncodeVarintSize(int64(latestFastStorageVersionOnDisk)) + encoding.EncodeBytesSize([]byte(testValue)))
-	err := encoding.EncodeVarint(&buf, int64(latestFastStorageVersionOnDisk))
-	require.NoError(t, err)
-	err = encoding.EncodeBytes(&buf, []byte(testValue))
-	require.NoError(t, err)
-	iterMock.EXPECT().Value().Return(buf.Bytes()).Times(1) // this is encoded as version 1 with value "2"
-	iterMock.EXPECT().Valid().Return(true).Times(1)
-	// Call Next at the end of loop iteration
+	iterMock.EXPECT().Value().Return(nil).Times(1)
 	iterMock.EXPECT().Next().Return().Times(1)
+	iterMock.EXPECT().Valid().Return(false).Times(1)
 	iterMock.EXPECT().Error().Return(nil).Times(1)
-	iterMock.EXPECT().Valid().Return(false).Times(1)
-	// Call Valid after first iteraton
-	iterMock.EXPECT().Valid().Return(false).Times(1)
 	iterMock.EXPECT().Close().Return(nil).Times(1)
 
 	tree := NewMutableTree(dbMock, 0, false, NewNopLogger())
@@ -1188,6 +1172,8 @@ func TestUpgradeStorageToFast_Delete_Stale_Success(t *testing.T) {
 			err = b.Set(ndb.fastNodeKey([]byte(key)), buf.Bytes())
 			require.NoError(t, err)
 		}
+		// sorts before the stale nodes, which must be deleted all the same
+		require.NoError(t, b.Set(ndb.fastNodeKey([]byte(keyPrefix)), []byte{0xff}))
 		require.NoError(t, b.Write())
 	}
 	type fields struct {
@@ -1220,6 +1206,7 @@ func TestUpgradeStorageToFast_Delete_Stale_Success(t *testing.T) {
 				require.Equal(t, []byte(mirror[i][1]), iter.Value())
 				i++
 			}
+			require.NoError(t, iter.Error())
 			require.Equal(t, len(mirror), i)
 		})
 	}

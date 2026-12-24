@@ -271,31 +271,35 @@ func (t *ImmutableTree) fastOrTreeIterator(fastItr dbm.Iterator, start, end []by
 // IterateRange makes a callback for all nodes with key between start and end non-inclusive.
 // If either are nil, then it is open on that side (nil, nil is the same as Iterate). The keys and
 // values must not be modified, since they may point to data stored within IAVL.
+// A read error ends the iteration early and is not reported; use Iterator to detect it.
 func (t *ImmutableTree) IterateRange(start, end []byte, ascending bool, fn func(key []byte, value []byte) bool) (stopped bool) {
 	if t.root == nil {
 		return false
 	}
-	return t.root.traverseInRange(t, start, end, ascending, false, false, func(node *Node) bool {
+	stopped, _ = t.root.traverseInRange(t, start, end, ascending, false, false, func(node *Node) bool {
 		if node.subtreeHeight == 0 {
 			return fn(node.key, node.value)
 		}
 		return false
 	})
+	return stopped
 }
 
 // IterateRangeInclusive makes a callback for all nodes with key between start and end inclusive.
 // If either are nil, then it is open on that side (nil, nil is the same as Iterate). The keys and
 // values must not be modified, since they may point to data stored within IAVL.
+// A read error ends the iteration early and is not reported; use Iterator to detect it.
 func (t *ImmutableTree) IterateRangeInclusive(start, end []byte, ascending bool, fn func(key, value []byte, version int64) bool) (stopped bool) {
 	if t.root == nil {
 		return false
 	}
-	return t.root.traverseInRange(t, start, end, ascending, true, false, func(node *Node) bool {
+	stopped, _ = t.root.traverseInRange(t, start, end, ascending, true, false, func(node *Node) bool {
 		if node.subtreeHeight == 0 {
 			return fn(node.key, node.value, node.nodeKey.version)
 		}
 		return false
 	})
+	return stopped
 }
 
 // IsFastCacheEnabled returns true if fast cache is enabled, false otherwise.
