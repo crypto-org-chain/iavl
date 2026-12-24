@@ -20,8 +20,8 @@ func TestPruneTestSuite(t *testing.T) {
 	suite.Run(t, new(PruneTestSuite))
 }
 
-func (s *PruneTestSuite) newTree(db dbm.DB, cacheSize int, options ...Option) {
-	s.tree = NewMutableTree(db, cacheSize, true, NewNopLogger(), options...)
+func (s *PruneTestSuite) newTree(db dbm.DB, options ...Option) {
+	s.tree = NewMutableTree(db, 100, true, NewNopLogger(), options...)
 	_, err := s.tree.Load()
 	s.Require().NoError(err)
 }
@@ -68,7 +68,7 @@ func (s *PruneTestSuite) TestSharedNodeKeepsKey() {
 				s.Require().NoError(s.tree.DeleteVersionsTo(1))
 
 				// Reload, so the reformatted node is cached under its original key.
-				s.newTree(s.tree.ndb.db, 100)
+				s.newTree(s.tree.ndb.db)
 				reader, err := s.tree.GetImmutable(3)
 				s.Require().NoError(err)
 				node, err := reader.root.getLeftNode(reader)
@@ -82,7 +82,7 @@ func (s *PruneTestSuite) TestSharedNodeKeepsKey() {
 
 	for _, tc := range testCases {
 		s.Run(tc.name, func() {
-			s.newTree(dbm.NewMemDB(), 100)
+			s.newTree(dbm.NewMemDB())
 			node := tc.malleate()
 			s.Require().Equal(rootKey.GetKey(), node.GetKey())
 
@@ -185,7 +185,7 @@ func (s *PruneTestSuite) loadLegacy(versions int, options ...Option) {
 
 	db := s.tree.ndb.db
 	s.restore(db, s.contents(legacy))
-	s.newTree(db, 100, options...)
+	s.newTree(db, options...)
 }
 
 // treeKeys returns the keys the versions need. A root (v, 1) with v <= prunedTo must have moved to (v, 0).
@@ -290,7 +290,7 @@ func (s *PruneTestSuite) TestInterruptedPrune() {
 				}))
 				s.Require().NotZero(neededOrphans, "the target must need nodes that a rolled back version orphaned")
 
-				s.newTree(s.tree.ndb.db, 100, FlushThresholdOption(1))
+				s.newTree(s.tree.ndb.db, FlushThresholdOption(1))
 				s.save("a", "b")
 				s.save("a")
 				s.save("b")
@@ -308,7 +308,7 @@ func (s *PruneTestSuite) TestInterruptedPrune() {
 			db := &flushHookDB{DB: goleveldb, onFlush: func() {}}
 			defer db.Close()
 			// A threshold of 1 flushes before every group of writes, so each flush is a point where a crash can stop the prune.
-			s.newTree(db, 100, FlushThresholdOption(1))
+			s.newTree(db, FlushThresholdOption(1))
 			tc.malleate()
 			latest, hash := s.tree.Version(), s.tree.Hash()
 			pruneTo := latest - tc.keep
