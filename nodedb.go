@@ -1401,7 +1401,7 @@ func (ndb *nodeDB) traverseNodes(fn func(node *Node) error) error {
 		if isRef, _ := isReferenceRoot(value); isRef {
 			return nil
 		}
-		node, err := MakeNode(bytes.Clone(key[1:]), bytes.Clone(value))
+		node, err := MakeNode(key[1:], bytes.Clone(value))
 		if err != nil {
 			return err
 		}

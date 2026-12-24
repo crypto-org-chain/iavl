@@ -16,98 +16,15 @@ When a version `v` is deleted, all nodes which removed in the current version wi
 
 #### DeleteVersionsFrom
 
-```golang
-// DeleteVersionsFrom permanently deletes all tree versions from the given version upwards.
-func (ndb *nodeDB) DeleteVersionsFrom(fromVersion int64) error {
-	latest, err := ndb.getLatestVersion()
-	if err != nil {
-		return err
-	}
-	if latest < fromVersion {
-		return nil
-	}
+Deletes the given version and every later one, for a rollback. It returns an error if one of those versions has active readers.
 
-	ndb.mtx.Lock()
-	for v, r := range ndb.versionReaders {
-		if v >= fromVersion && r != 0 {
-			return fmt.Errorf("unable to delete version %v with %v active readers", v, r)
-		}
-	}
-	ndb.mtx.Unlock()
-
-	// Delete the nodes
-	err = ndb.traverseRange(nodeKeyFormat.Key(fromVersion), nodeKeyFormat.Key(latest+1), func(k, v []byte) error {
-		if err = ndb.batch.Delete(k); err != nil {
-			return err
-		}
-		return nil
-	})
-
-	if err != nil {
-		return err
-	}
-
-	// NOTICE: we don't touch fast node indexes here, because it'll be rebuilt later because of version mismatch.
-
-	ndb.resetLatestVersion(fromVersion - 1)
-
-	return nil
-}
-```
+Nodes are deleted from the latest version down, so a crash partway leaves no gap in the versions. Repeating the rollback with the same version finishes it.
 
 #### DeleteVersionsTo
 
-```golang
-// DeleteVersionsTo deletes the oldest versions up to the given version from disk.
-func (ndb *nodeDB) DeleteVersionsTo(toVersion int64) error {
-	first, err := ndb.getFirstVersion()
-	if err != nil {
-		return err
-	}
+Deletes the oldest versions up to the given version. It returns an error if one of those versions has active readers, or if it would delete the latest version.
 
-	latest, err := ndb.getLatestVersion()
-	if err != nil {
-		return err
-	}
-
-	if toVersion < first || latest <= toVersion {
-		return fmt.Errorf("the version should be in the range of [%d, %d)", first, latest)
-	}
-
-	for v, r := range ndb.versionReaders {
-		if v >= first && v <= toVersion && r != 0 {
-			return fmt.Errorf("unable to delete version %v with %v active readers", v, r)
-		}
-	}
-
-	for version := first; version <= toVersion; version++ {
-		if err := ndb.deleteVersion(version); err != nil {
-			return err
-		}
-		ndb.resetFirstVersion(version + 1)
-	}
-
-	return nil
-}
-
-// deleteVersion deletes a tree version from disk.
-// deletes orphans
-func (ndb *nodeDB) deleteVersion(version int64) error {
-	rootKey, err := ndb.GetRoot(version)
-	if err != nil {
-		return err
-	}
-	if rootKey == nil || rootKey.version < version {
-		if err := ndb.batch.Delete(ndb.nodeKey(&NodeKey{version: version, nonce: 1})); err != nil {
-			return err
-		}
-	}
-
-	return ndb.traverseOrphans(version, func(orphan *Node) error {
-		return ndb.batch.Delete(ndb.nodeKey(orphan.nodeKey))
-	})
-}
-```
+Each version is deleted in one atomic batch write, so a crash leaves the remaining ones readable. Versions in the legacy format are the exception: they are deleted together, once the given version reaches the latest of them. The nodes to delete are the version's orphans: those the next version no longer uses.
 
 ##### Travesing Orphans
 
