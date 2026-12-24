@@ -505,20 +505,14 @@ func (ndb *nodeDB) deleteVersion(version int64, cache *rootkeyCache) error {
 		return err
 	}
 	if bytes.Equal(literalRootKey, nextRootKey) {
-		root, err := ndb.GetNode(nextRootKey)
+		root, err := ndb.db.Get(ndb.nodeKey(literalRootKey))
 		if err != nil {
 			return err
 		}
 		// the root should be reformatted to (version, 0) in the DB.
-		// Readers share this node through the node cache, so its key must not change.
-		var buf bytes.Buffer
-		buf.Grow(root.encodedSize())
-		if err := root.writeBytes(&buf); err != nil {
-			return err
-		}
 		reformattedKey := NodeKey{version: version, nonce: 0}
 		ops = append(ops,
-			batchOp{key: ndb.nodeKey(reformattedKey.GetKey()), value: buf.Bytes()},
+			batchOp{key: ndb.nodeKey(reformattedKey.GetKey()), value: root},
 			// ensure that the given version is not included in the root search
 			deleteOp(ndb.nodeKey(literalRootKey)),
 		)
