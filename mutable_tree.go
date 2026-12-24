@@ -256,7 +256,7 @@ func (tree *MutableTree) Iterate(fn func(key []byte, value []byte) bool) (stoppe
 			return true, nil
 		}
 	}
-	return false, nil
+	return false, itr.Error()
 }
 
 // Iterator returns an iterator over the mutable tree.
@@ -470,6 +470,23 @@ func (tree *MutableTree) Load() (int64, error) {
 
 // Returns the version number of the specific version found
 func (tree *MutableTree) LoadVersion(targetVersion int64) (int64, error) {
+	latestVersion, err := tree.loadVersion(targetVersion)
+	if err != nil {
+		return latestVersion, err
+	}
+
+	if !tree.skipFastStorageUpgrade {
+		// Attempt to upgrade
+		if _, err := tree.enableFastStorageAndCommitIfNotEnabled(); err != nil {
+			return 0, err
+		}
+	}
+
+	return latestVersion, nil
+}
+
+// loadVersion is LoadVersion without the fast storage upgrade.
+func (tree *MutableTree) loadVersion(targetVersion int64) (int64, error) {
 	firstVersion, err := tree.ndb.getFirstVersion()
 	if err != nil {
 		return 0, err
@@ -496,12 +513,6 @@ func (tree *MutableTree) LoadVersion(targetVersion int64) (int64, error) {
 
 	if firstVersion == 0 {
 		if targetVersion <= 0 {
-			if !tree.skipFastStorageUpgrade {
-				tree.mtx.Lock()
-				defer tree.mtx.Unlock()
-				_, err := tree.enableFastStorageAndCommitIfNotEnabled()
-				return 0, err
-			}
 			return 0, nil
 		}
 		return 0, fmt.Errorf("no versions found while trying to load %v", targetVersion)
@@ -533,20 +544,14 @@ func (tree *MutableTree) LoadVersion(targetVersion int64) (int64, error) {
 
 	tree.publishSaved(iTree)
 
-	if !tree.skipFastStorageUpgrade {
-		// Attempt to upgrade
-		if _, err := tree.enableFastStorageAndCommitIfNotEnabled(); err != nil {
-			return 0, err
-		}
-	}
-
 	return latestVersion, nil
 }
 
 // LoadVersionForOverwriting loads targetVersion and deletes every later version.
 // As in LoadVersion, a target of 0 or less means the latest version.
 func (tree *MutableTree) LoadVersionForOverwriting(targetVersion int64) error {
-	latestVersion, err := tree.LoadVersion(targetVersion)
+	// Upgrading the fast storage here would read the latest version, which an interrupted rollback leaves half deleted.
+	latestVersion, err := tree.loadVersion(targetVersion)
 	if err != nil {
 		return err
 	}

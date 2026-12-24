@@ -84,6 +84,35 @@ func TestUnsavedFastIterator_NewIterator_NilAdditions_Failure(t *testing.T) {
 	})
 }
 
+func TestIterator_MissingNode(t *testing.T) {
+	db := dbm.NewMemDB()
+	tree := NewMutableTree(db, 0, true, NewNopLogger())
+	for _, key := range []string{"a", "b", "c", "d"} {
+		_, err := tree.Set([]byte(key), []byte(key))
+		require.NoError(t, err)
+	}
+	_, version, err := tree.SaveVersion()
+	require.NoError(t, err)
+	require.NoError(t, db.Delete(tree.ndb.nodeKey(tree.root.rightNodeKey)))
+
+	reopened := NewMutableTree(db, 0, true, NewNopLogger())
+	_, err = reopened.Load()
+	require.NoError(t, err)
+	immutable, err := reopened.GetImmutable(version)
+	require.NoError(t, err)
+
+	itr := NewIterator(nil, nil, true, immutable)
+	_, err = iteratorContent(itr, nil)
+	require.ErrorIs(t, err, errValueMissing)
+	require.ErrorIs(t, itr.Close(), errValueMissing)
+
+	visit := func(_, _ []byte) bool { return false }
+	_, err = immutable.Iterate(visit)
+	require.ErrorIs(t, err, errValueMissing)
+	_, err = reopened.Iterate(visit)
+	require.ErrorIs(t, err, errValueMissing)
+}
+
 func TestIterator_Empty_Invalid(t *testing.T) {
 	config := &iteratorTestConfig{
 		startByteToSet: 'a',

@@ -1232,12 +1232,23 @@ func TestUpgradeStorageToFast_OlderVersionLoaded(t *testing.T) {
 	testCases := []struct {
 		name                     string
 		fastNodesSavedInVersion1 bool
+		interruptedUpgrade       bool
 		overwrite                bool
+		overwriteSkipsUpgrade    bool
 	}{
-		{"fast storage never enabled", false, false},
-		{"fast index left at version 1", true, false},
-		{"fast storage never enabled, overwriting", false, true},
-		{"fast index left at version 1, overwriting", true, true},
+		{name: "fast storage never enabled"},
+		{name: "fast index left at version 1", fastNodesSavedInVersion1: true},
+		{name: "fast storage never enabled, overwriting", overwrite: true},
+		{name: "fast storage never enabled, overwriting without upgrade", overwrite: true, overwriteSkipsUpgrade: true},
+		{name: "fast index left at version 1, overwriting", fastNodesSavedInVersion1: true, overwrite: true},
+		{
+			name:                     "upgrade from version 1 interrupted, overwriting",
+			fastNodesSavedInVersion1: true, interruptedUpgrade: true, overwrite: true,
+		},
+		{
+			name:                     "upgrade from version 1 interrupted, overwriting without upgrade",
+			fastNodesSavedInVersion1: true, interruptedUpgrade: true, overwrite: true, overwriteSkipsUpgrade: true,
+		},
 	}
 
 	for _, tc := range testCases {
@@ -1268,6 +1279,13 @@ func TestUpgradeStorageToFast_OlderVersionLoaded(t *testing.T) {
 				_, err = tree.Set([]byte("c"), []byte("2"))
 				require.NoError(t, err)
 			})
+
+			if tc.interruptedUpgrade {
+				upgrade := NewMutableTree(db, 0, false, NewNopLogger())
+				require.NoError(t, upgrade.ndb.DeleteFastNode([]byte("b")))
+				require.NoError(t, upgrade.ndb.SaveFastNodeNoCache(fastnode.NewNode([]byte("a"), []byte("2"), 2)))
+				require.NoError(t, upgrade.ndb.Commit())
+			}
 
 			requireContent := func(tree *ImmutableTree, wantFastIndex bool, want map[string]string) {
 				t.Helper()
@@ -1301,8 +1319,28 @@ func TestUpgradeStorageToFast_OlderVersionLoaded(t *testing.T) {
 
 			latestVersion, wantLatest := int64(2), version2
 			if tc.overwrite {
-				// Version 2 is deleted, which leaves version 1 as the latest.
-				require.NoError(t, tree.LoadVersionForOverwriting(1))
+				reader, err := tree.GetImmutable(2)
+				require.NoError(t, err)
+				exporter, err := reader.Export()
+				require.NoError(t, err)
+				labelBefore := tree.ndb.getStorageVersion()
+				require.ErrorContains(t, tree.LoadVersionForOverwriting(1), "active readers")
+				require.Equal(t, labelBefore, tree.ndb.getStorageVersion())
+				exporter.Close()
+
+				if tc.overwriteSkipsUpgrade {
+					skipping := NewMutableTree(db, 0, true, NewNopLogger())
+					require.NoError(t, skipping.LoadVersionForOverwriting(1))
+					require.Equal(t, tc.fastNodesSavedInVersion1, skipping.ndb.hasUpgradedToFastStorage())
+					requireContent(skipping.ImmutableTree, false, version1)
+
+					tree = NewMutableTree(db, 0, false, NewNopLogger())
+					_, err = tree.Load()
+					require.NoError(t, err)
+				} else {
+					// Version 2 is deleted, which leaves version 1 as the latest.
+					require.NoError(t, tree.LoadVersionForOverwriting(1))
+				}
 				latestVersion, wantLatest = 1, version1
 			} else {
 				_, err = tree.LoadVersion(1)
@@ -1328,6 +1366,34 @@ func TestUpgradeStorageToFast_OlderVersionLoaded(t *testing.T) {
 			require.Equal(t, version1["a"], string(value))
 		})
 	}
+}
+
+func TestUpgradeStorageToFast_LabeledVersionSavedAgain(t *testing.T) {
+	db := dbm.NewMemDB()
+	key := []byte("a")
+	save := func(tree *MutableTree, value string) {
+		_, err := tree.Set(key, []byte(value))
+		require.NoError(t, err)
+		_, _, err = tree.SaveVersion()
+		require.NoError(t, err)
+	}
+
+	tree := NewMutableTree(db, 0, false, NewNopLogger())
+	save(tree, "1")
+	save(tree, "2")
+
+	// Without the fast storage upgrade, version 2 is replaced and the fast node still holds the old value.
+	tree = NewMutableTree(db, 0, true, NewNopLogger())
+	require.NoError(t, tree.LoadVersionForOverwriting(1))
+	save(tree, "new 2")
+
+	tree = NewMutableTree(db, 0, false, NewNopLogger())
+	version, err := tree.Load()
+	require.NoError(t, err)
+	require.Equal(t, int64(2), version)
+	value, err := tree.Get(key)
+	require.NoError(t, err)
+	require.Equal(t, "new 2", string(value))
 }
 
 func TestUpgradeStorageToFast_LatestVersionWithoutRoot(t *testing.T) {

@@ -73,6 +73,8 @@ var (
 
 )
 
+var errValueMissing = errors.New("Value missing")
+
 var errInvalidFastStorageVersion = fmt.Errorf("fast storage version must be in the format <storage version>%s<latest fast cache version>", fastStorageVersionDelimiter)
 
 type nodeDB struct {
@@ -181,7 +183,7 @@ func (ndb *nodeDB) GetNode(nk []byte) (*Node, error) {
 		}
 	}
 	if buf == nil {
-		return nil, fmt.Errorf("Value missing for key %v corresponding to nodeKey %x", nk, nodeKey)
+		return nil, fmt.Errorf("%w for key %v corresponding to nodeKey %x", errValueMissing, nk, nodeKey)
 	}
 
 	var node *Node
@@ -525,28 +527,63 @@ func (ndb *nodeDB) deleteVersion(version int64, cache *rootkeyCache) error {
 	return ndb.applyFromPruning(ops...)
 }
 
-// deleteLegacyNodes deletes all legacy nodes with the given version from disk.
-// NOTE: This is only used for DeleteVersionsFrom.
-func (ndb *nodeDB) deleteLegacyNodes(version int64, nk []byte) error {
+// deleteLegacyNodes deletes the legacy nodes under nk that were created after keepVersion, children before their parent.
+func (ndb *nodeDB) deleteLegacyNodes(keepVersion int64, nk []byte) error {
 	node, err := ndb.GetNode(nk)
+	if errors.Is(err, errValueMissing) {
+		// An interrupted rollback deleted this node, and its children before it.
+		return nil
+	}
 	if err != nil {
 		return err
 	}
-	if node.nodeKey.version < version {
+	if node.nodeKey.version <= keepVersion {
 		// it will skip the whole subtree.
 		return nil
 	}
 	if node.leftNodeKey != nil {
-		if err := ndb.deleteLegacyNodes(version, node.leftNodeKey); err != nil {
+		if err := ndb.deleteLegacyNodes(keepVersion, node.leftNodeKey); err != nil {
 			return err
 		}
 	}
 	if node.rightNodeKey != nil {
-		if err := ndb.deleteLegacyNodes(version, node.rightNodeKey); err != nil {
+		if err := ndb.deleteLegacyNodes(keepVersion, node.rightNodeKey); err != nil {
 			return err
 		}
 	}
 	return ndb.batch.Delete(ndb.legacyNodeKey(nk))
+}
+
+// deleteLegacyVersionsFrom deletes the roots and nodes only. deleteLegacyVersions removes all orphan records at once.
+func (ndb *nodeDB) deleteLegacyVersionsFrom(fromVersion, legacyLatestVersion int64) error {
+	type legacyRoot struct {
+		version int64
+		hash    []byte
+	}
+	roots := []legacyRoot{{version: fromVersion - 1}}
+	if err := ndb.traverseRange(legacyRootKeyFormat.Key(fromVersion), legacyRootKeyFormat.Key(legacyLatestVersion+1), func(k, v []byte) error {
+		var version int64
+		legacyRootKeyFormat.Scan(k, &version)
+		roots = append(roots, legacyRoot{version: version, hash: bytes.Clone(v)})
+		return nil
+	}); err != nil {
+		return err
+	}
+
+	// Newest first, and only the nodes that the next older version lacks, so no remaining version needs a deleted node.
+	for i := len(roots) - 1; i > 0; i-- {
+		root := roots[i]
+		if len(root.hash) > 0 { // an empty tree has no nodes
+			if err := ndb.deleteLegacyNodes(roots[i-1].version, root.hash); err != nil {
+				return err
+			}
+		}
+		if err := ndb.batch.Delete(ndb.legacyRootKey(root.version)); err != nil {
+			return err
+		}
+	}
+
+	return nil
 }
 
 // deleteLegacyVersions deletes all legacy versions from disk.
@@ -603,42 +640,39 @@ func (ndb *nodeDB) DeleteVersionsFrom(fromVersion int64) error {
 	}
 	ndb.mtx.Unlock()
 
-	// Delete the legacy versions
 	legacyLatestVersion, err := ndb.getLegacyLatestVersion()
 	if err != nil {
 		return err
 	}
-	dumpFromVersion := fromVersion
-	if legacyLatestVersion >= fromVersion {
-		if err := ndb.traverseRange(legacyRootKeyFormat.Key(fromVersion), legacyRootKeyFormat.Key(legacyLatestVersion+1), func(k, v []byte) error {
-			var version int64
-			legacyRootKeyFormat.Scan(k, &version)
-			// delete the legacy nodes
-			if err := ndb.deleteLegacyNodes(version, v); err != nil {
-				return err
-			}
-			// it will skip the orphans because orphans will be removed at once in `deleteLegacyVersions`
-			// delete the legacy root
-			return ndb.batch.Delete(k)
-		}); err != nil {
+
+	if ndb.hasUpgradedToFastStorage() {
+		// The fast nodes no longer match, and a later version may reuse their label. Version 0 forces a rebuild on the next upgrade.
+		if err := ndb.SetFastStorageVersionToBatch(0); err != nil {
 			return err
 		}
-		// Update the legacy latest version forcibly
-		ndb.legacyLatestVersion = 0
-		fromVersion = legacyLatestVersion + 1
 	}
 
 	// Delete the nodes for new format
-	err = ndb.traverseRange(nodeKeyPrefixFormat.KeyInt64(fromVersion), nodeKeyPrefixFormat.KeyInt64(latest+1), func(k, _ []byte) error {
+	firstNodeVersion := fromVersion
+	if legacyLatestVersion >= fromVersion-1 {
+		// No new format version stays. SaveVersion without changes copies the legacy root to a new format node that keeps
+		// the root's own version, which can be older than fromVersion.
+		firstNodeVersion = genesisVersion
+	}
+	if err := ndb.traverseRange(nodeKeyPrefixFormat.KeyInt64(firstNodeVersion), nodeKeyPrefixFormat.KeyInt64(latest+1), func(k, _ []byte) error {
 		return ndb.batch.Delete(k)
-	})
-	if err != nil {
+	}); err != nil {
 		return err
 	}
 
-	// NOTICE: we don't touch fast node indexes here, because it'll be rebuilt later because of version mismatch.
+	if legacyLatestVersion >= fromVersion {
+		if err := ndb.deleteLegacyVersionsFrom(fromVersion, legacyLatestVersion); err != nil {
+			return err
+		}
+		ndb.resetLegacyLatestVersion(0)
+	}
 
-	ndb.resetLatestVersion(dumpFromVersion - 1)
+	ndb.resetLatestVersion(fromVersion - 1)
 
 	return nil
 }

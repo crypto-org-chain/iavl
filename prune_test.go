@@ -174,14 +174,8 @@ func (b *flushHookBatch) Write() error {
 }
 
 func (s *PruneTestSuite) contents(db dbm.DB) map[string]string {
-	itr, err := db.Iterator(nil, nil)
+	contents, err := iteratorContent(db.Iterator(nil, nil))
 	s.Require().NoError(err)
-	defer itr.Close()
-	contents := make(map[string]string)
-	for ; itr.Valid(); itr.Next() {
-		contents[string(itr.Key())] = string(itr.Value())
-	}
-	s.Require().NoError(itr.Error())
 	return contents
 }
 
