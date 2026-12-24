@@ -1347,7 +1347,7 @@ func (ndb *nodeDB) legacyNodes() ([]*Node, error) {
 	nodes := []*Node{}
 
 	err := ndb.traversePrefix(legacyNodeKeyFormat.Prefix(), func(key, value []byte) error {
-		node, err := MakeLegacyNode(bytes.Clone(key[1:]), value)
+		node, err := MakeLegacyNode(bytes.Clone(key[1:]), bytes.Clone(value))
 		if err != nil {
 			return err
 		}
@@ -1401,7 +1401,7 @@ func (ndb *nodeDB) traverseNodes(fn func(node *Node) error) error {
 		if isRef, _ := isReferenceRoot(value); isRef {
 			return nil
 		}
-		node, err := MakeNode(key[1:], value)
+		node, err := MakeNode(bytes.Clone(key[1:]), bytes.Clone(value))
 		if err != nil {
 			return err
 		}

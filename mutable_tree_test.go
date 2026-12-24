@@ -2018,3 +2018,22 @@ func TestSavedVersionReadsDuringWrites(t *testing.T) {
 		})
 	}
 }
+
+func TestLoadVersionForOverwriting_DropsCachedFastNodes(t *testing.T) {
+	tree := NewMutableTree(reusedBufferDB{dbm.NewMemDB()}, 100, false, NewNopLogger())
+	save := func(key, value string) {
+		_, err := tree.Set([]byte(key), []byte(value))
+		require.NoError(t, err)
+		_, _, err = tree.SaveVersion()
+		require.NoError(t, err)
+	}
+	save("a", "old")
+	save("a", "rolled back")
+
+	require.NoError(t, tree.LoadVersionForOverwriting(1))
+	save("b", "b") // reuses the version number of the cached fast node
+
+	value, err := tree.Get([]byte("a"))
+	require.NoError(t, err)
+	require.Equal(t, "old", string(value))
+}

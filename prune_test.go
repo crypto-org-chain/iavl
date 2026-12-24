@@ -1,6 +1,7 @@
 package iavl
 
 import (
+	"bytes"
 	"fmt"
 	"maps"
 	"testing"
@@ -126,38 +127,48 @@ type reusedBufferDB struct{ dbm.DB }
 
 func (db reusedBufferDB) Iterator(start, end []byte) (dbm.Iterator, error) {
 	itr, err := db.DB.Iterator(start, end)
-	return &reusedBufferIterator{Iterator: itr}, err
+	if err != nil {
+		return nil, err
+	}
+	return &reusedBufferIterator{Iterator: itr}, nil
 }
 
 func (db reusedBufferDB) ReverseIterator(start, end []byte) (dbm.Iterator, error) {
 	itr, err := db.DB.ReverseIterator(start, end)
-	return &reusedBufferIterator{Iterator: itr}, err
+	if err != nil {
+		return nil, err
+	}
+	return &reusedBufferIterator{Iterator: itr}, nil
 }
 
 type reusedBufferIterator struct {
 	dbm.Iterator
-	key, value []byte
+	lent [][]byte
 }
 
-func (itr *reusedBufferIterator) Key() []byte {
-	itr.key = append(itr.key[:0], itr.Iterator.Key()...)
-	return itr.key
+func (itr *reusedBufferIterator) lend(bz []byte) []byte {
+	bz = bytes.Clone(bz)
+	itr.lent = append(itr.lent, bz)
+	return bz
 }
 
-func (itr *reusedBufferIterator) Value() []byte {
-	itr.value = append(itr.value[:0], itr.Iterator.Value()...)
-	return itr.value
+func (itr *reusedBufferIterator) reclaim() {
+	for _, bz := range itr.lent {
+		clear(bz)
+	}
+	itr.lent = nil
 }
+
+func (itr *reusedBufferIterator) Key() []byte   { return itr.lend(itr.Iterator.Key()) }
+func (itr *reusedBufferIterator) Value() []byte { return itr.lend(itr.Iterator.Value()) }
 
 func (itr *reusedBufferIterator) Next() {
-	clear(itr.key)
-	clear(itr.value)
+	itr.reclaim()
 	itr.Iterator.Next()
 }
 
 func (itr *reusedBufferIterator) Close() error {
-	clear(itr.key)
-	clear(itr.value)
+	itr.reclaim()
 	return itr.Iterator.Close()
 }
 

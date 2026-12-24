@@ -239,14 +239,15 @@ func (s *LegacyRollbackTestSuite) write(db dbm.DB, contents map[string]string) {
 }
 
 func (s *LegacyRollbackTestSuite) requireOnlyNodesOf(ndb *nodeDB, versions []int) {
-	expected := make(map[string]struct{})
+	contentOf := func(node *Node) string { return fmt.Sprintf("%x=%x", node.key, node.value) }
+	expected := make(map[string]string)
 	for _, version := range versions {
 		rootKey, err := ndb.GetRoot(int64(version))
 		s.Require().NoError(err)
 		itr, err := NewNodeIterator(rootKey, ndb)
 		s.Require().NoError(err)
 		for ; itr.Valid(); itr.Next(false) {
-			expected[string(itr.GetNode().GetKey())] = struct{}{}
+			expected[string(itr.GetNode().GetKey())] = contentOf(itr.GetNode())
 		}
 		s.Require().NoError(itr.Error())
 	}
@@ -255,9 +256,9 @@ func (s *LegacyRollbackTestSuite) requireOnlyNodesOf(ndb *nodeDB, versions []int
 	s.Require().NoError(err)
 	nodes, err := ndb.nodes()
 	s.Require().NoError(err)
-	stored := make(map[string]struct{})
+	stored := make(map[string]string)
 	for _, node := range append(legacyNodes, nodes...) {
-		stored[string(node.GetKey())] = struct{}{}
+		stored[string(node.GetKey())] = contentOf(node)
 	}
 	s.Require().Equal(expected, stored)
 }
