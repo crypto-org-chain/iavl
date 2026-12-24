@@ -22,7 +22,7 @@ Nodes are deleted from the latest version down, so a crash partway leaves no gap
 
 #### DeleteVersionsTo
 
-Deletes the oldest versions up to the given version. It returns an error if one of those versions has active readers, or if it would delete the latest version.
+Deletes the oldest versions up to the given version. It returns an error if one of those versions has active readers, or if it would delete the latest version. With the `AsyncPruning` option it only records the version and returns: a background goroutine deletes the versions, and logs and retries these errors.
 
 Each version is deleted in one atomic batch write, so a crash leaves the remaining ones readable. Versions in the legacy format are the exception: they are deleted together, once the given version reaches the latest of them. The nodes to delete are the version's orphans: those the next version no longer uses.
 

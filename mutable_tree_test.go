@@ -2048,12 +2048,18 @@ type failingIteratorDB struct {
 
 func (db *failingIteratorDB) Iterator(start, end []byte) (dbm.Iterator, error) {
 	itr, err := db.DB.Iterator(start, end)
-	return db.wrap(start, itr), err
+	if err != nil {
+		return nil, err
+	}
+	return db.wrap(start, itr), nil
 }
 
 func (db *failingIteratorDB) ReverseIterator(start, end []byte) (dbm.Iterator, error) {
 	itr, err := db.DB.ReverseIterator(start, end)
-	return db.wrap(start, itr), err
+	if err != nil {
+		return nil, err
+	}
+	return db.wrap(start, itr), nil
 }
 
 func (db *failingIteratorDB) wrap(start []byte, itr dbm.Iterator) dbm.Iterator {
@@ -2076,26 +2082,36 @@ func TestLoadVersionForOverwriting_IteratorError(t *testing.T) {
 	for _, tc := range []struct {
 		name       string
 		failPrefix []byte
+		target     int64
+		versions   []int
+		content    map[string]string
 	}{
-		{"nodes", nodeKeyFormat.Prefix()},
-		{"fast nodes", fastKeyFormat.Key()},
+		{"nodes", nodeKeyFormat.Prefix(), 4, []int{1, 2, 3, 4}, map[string]string{"a": "a", "b": "b"}},
+		{"fast nodes", fastKeyFormat.Key(), 4, []int{1, 2, 3, 4}, map[string]string{"a": "a", "b": "b"}},
+		{"legacy roots", legacyRootKeyFormat.Key(), 1, []int{1}, map[string]string{}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			db := &failingIteratorDB{DB: dbm.NewMemDB()}
+			memDB := dbm.NewMemDB()
+			for version := int64(1); version <= 3; version++ {
+				require.NoError(t, memDB.Set(legacyRootKeyFormat.Key(version), []byte{})) // an empty tree
+			}
+			db := &failingIteratorDB{DB: memDB}
 			tree := NewMutableTree(db, 0, false, NewNopLogger())
+			_, err := tree.Load()
+			require.NoError(t, err)
 			saveKeys(t, tree, "a", "b")
 			saveKeys(t, tree, "c", "d")
 
 			db.failPrefix = tc.failPrefix
-			require.ErrorIs(t, tree.LoadVersionForOverwriting(1), errFailedIterator)
+			require.ErrorIs(t, tree.LoadVersionForOverwriting(tc.target), errFailedIterator)
 
 			db.failPrefix = nil
 			tree = NewMutableTree(db, 0, false, NewNopLogger())
-			require.NoError(t, tree.LoadVersionForOverwriting(1))
-			require.Equal(t, []int{1}, tree.AvailableVersions())
+			require.NoError(t, tree.LoadVersionForOverwriting(tc.target))
+			require.Equal(t, tc.versions, tree.AvailableVersions())
 			content, err := iteratorContent(tree.Iterator(nil, nil, true))
 			require.NoError(t, err)
-			require.Equal(t, map[string]string{"a": "a", "b": "b"}, content)
+			require.Equal(t, tc.content, content)
 		})
 	}
 }
