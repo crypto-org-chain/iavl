@@ -558,7 +558,7 @@ func (ndb *nodeDB) deleteLegacyVersionsFrom(fromVersion, legacyLatestVersion int
 	if err := ndb.traverseRange(legacyRootKeyFormat.Key(fromVersion), legacyRootKeyFormat.Key(legacyLatestVersion+1), func(k, v []byte) error {
 		var version int64
 		legacyRootKeyFormat.Scan(k, &version)
-		roots = append(roots, legacyRoot{version: version, hash: bytes.Clone(v)})
+		roots = append(roots, legacyRoot{version: version, hash: v})
 		return nil
 	}); err != nil {
 		return err
@@ -585,7 +585,7 @@ func (ndb *nodeDB) deleteLegacyVersionsFrom(fromVersion, legacyLatestVersion int
 func (ndb *nodeDB) deleteLegacyVersions(legacyLatestVersion int64) error {
 	// Delete orphans for all legacy versions
 	if err := ndb.traversePrefix(legacyOrphanKeyFormat.Key(), func(key, value []byte) error {
-		ops := []batchOp{deleteOp(bytes.Clone(key))}
+		ops := []batchOp{deleteOp(key)}
 		var fromVersion, toVersion int64
 		legacyOrphanKeyFormat.Scan(key, &toVersion, &fromVersion)
 		if (fromVersion <= legacyLatestVersion && toVersion < legacyLatestVersion) || fromVersion > legacyLatestVersion {
@@ -599,7 +599,7 @@ func (ndb *nodeDB) deleteLegacyVersions(legacyLatestVersion int64) error {
 	// Delete the other legacy roots
 	latestRootKey := legacyRootKeyFormat.Key(legacyLatestVersion)
 	if err := ndb.traverseRange(legacyRootKeyFormat.Key(), latestRootKey, func(key, _ []byte) error {
-		return ndb.applyFromPruning(deleteOp(bytes.Clone(key)))
+		return ndb.applyFromPruning(deleteOp(key))
 	}); err != nil {
 		return err
 	}
@@ -649,7 +649,7 @@ func (ndb *nodeDB) DeleteVersionsFrom(fromVersion int64) error {
 	if legacyLatestVersion >= fromVersion-1 {
 		// A copy of an unchanged legacy root keeps the root's older version and would pass for the latest if it outlived the newer ones.
 		if err := ndb.traverseRange(nodeKeyPrefixFormat.KeyInt64(genesisVersion), nodeKeyPrefixFormat.KeyInt64(fromVersion), func(k, _ []byte) error {
-			return ndb.batch.Delete(bytes.Clone(k))
+			return ndb.batch.Delete(k)
 		}); err != nil {
 			return err
 		}
@@ -676,14 +676,7 @@ func (ndb *nodeDB) deleteNodesFrom(fromVersion, latest int64) error {
 	if err != nil {
 		return err
 	}
-	defer itr.Close()
-
-	for ; itr.Valid(); itr.Next() {
-		if err := ndb.batch.Delete(bytes.Clone(itr.Key())); err != nil {
-			return err
-		}
-	}
-	return itr.Error()
+	return traverseIterator(itr, func(k, _ []byte) error { return ndb.batch.Delete(k) })
 }
 
 // startPruning starts the pruning process.
@@ -1110,14 +1103,18 @@ func (ndb *nodeDB) traverseRange(start []byte, end []byte, fn func(k, v []byte) 
 	if err != nil {
 		return err
 	}
+	return traverseIterator(itr, fn)
+}
+
+// traverseIterator closes itr. fn may keep the key and value: they are copies, valid after the iterator moves on.
+func traverseIterator(itr dbm.Iterator, fn func(k, v []byte) error) error {
 	defer itr.Close()
 
 	for ; itr.Valid(); itr.Next() {
-		if err := fn(itr.Key(), itr.Value()); err != nil {
+		if err := fn(bytes.Clone(itr.Key()), bytes.Clone(itr.Value())); err != nil {
 			return err
 		}
 	}
-
 	return itr.Error()
 }
 
@@ -1127,15 +1124,7 @@ func (ndb *nodeDB) traversePrefix(prefix []byte, fn func(k, v []byte) error) err
 	if err != nil {
 		return err
 	}
-	defer itr.Close()
-
-	for ; itr.Valid(); itr.Next() {
-		if err := fn(itr.Key(), itr.Value()); err != nil {
-			return err
-		}
-	}
-
-	return itr.Error()
+	return traverseIterator(itr, fn)
 }
 
 // Get the iterator for a given prefix.
@@ -1341,7 +1330,7 @@ func (ndb *nodeDB) legacyNodes() ([]*Node, error) {
 	nodes := []*Node{}
 
 	err := ndb.traversePrefix(legacyNodeKeyFormat.Prefix(), func(key, value []byte) error {
-		node, err := MakeLegacyNode(bytes.Clone(key[1:]), bytes.Clone(value))
+		node, err := MakeLegacyNode(key[1:], value)
 		if err != nil {
 			return err
 		}
@@ -1395,7 +1384,7 @@ func (ndb *nodeDB) traverseNodes(fn func(node *Node) error) error {
 		if isRef, _ := isReferenceRoot(value); isRef {
 			return nil
 		}
-		node, err := MakeNode(key[1:], bytes.Clone(value))
+		node, err := MakeNode(key[1:], value)
 		if err != nil {
 			return err
 		}

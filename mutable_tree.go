@@ -612,7 +612,7 @@ func (tree *MutableTree) enableFastStorageAndCommitIfNotEnabled() (bool, error) 
 	// be worth to delete the fast nodes from disk.
 	// They are not decoded, so an unreadable fast node is replaced too.
 	if err := tree.ndb.traverseFastNodes(func(k, _ []byte) error {
-		return tree.ndb.DeleteFastNode(bytes.Clone(k[1:]))
+		return tree.ndb.DeleteFastNode(k[1:])
 	}); err != nil {
 		return false, err
 	}
