@@ -591,7 +591,7 @@ func (ndb *nodeDB) deleteLegacyVersionsFrom(fromVersion, legacyLatestVersion int
 func (ndb *nodeDB) deleteLegacyVersions(legacyLatestVersion int64) error {
 	// Delete orphans for all legacy versions
 	if err := ndb.traversePrefix(legacyOrphanKeyFormat.Key(), func(key, value []byte) error {
-		ops := []batchOp{deleteOp(key)}
+		ops := []batchOp{deleteOp(bytes.Clone(key))}
 		var fromVersion, toVersion int64
 		legacyOrphanKeyFormat.Scan(key, &toVersion, &fromVersion)
 		if (fromVersion <= legacyLatestVersion && toVersion < legacyLatestVersion) || fromVersion > legacyLatestVersion {
@@ -605,7 +605,7 @@ func (ndb *nodeDB) deleteLegacyVersions(legacyLatestVersion int64) error {
 	// Delete the other legacy roots
 	latestRootKey := legacyRootKeyFormat.Key(legacyLatestVersion)
 	if err := ndb.traverseRange(legacyRootKeyFormat.Key(), latestRootKey, func(key, _ []byte) error {
-		return ndb.applyFromPruning(deleteOp(key))
+		return ndb.applyFromPruning(deleteOp(bytes.Clone(key)))
 	}); err != nil {
 		return err
 	}
@@ -655,7 +655,7 @@ func (ndb *nodeDB) DeleteVersionsFrom(fromVersion int64) error {
 	if legacyLatestVersion >= fromVersion-1 {
 		// A copy of an unchanged legacy root keeps the root's older version and would pass for the latest if it outlived the newer ones.
 		if err := ndb.traverseRange(nodeKeyPrefixFormat.KeyInt64(genesisVersion), nodeKeyPrefixFormat.KeyInt64(fromVersion), func(k, _ []byte) error {
-			return ndb.batch.Delete(k)
+			return ndb.batch.Delete(bytes.Clone(k))
 		}); err != nil {
 			return err
 		}
@@ -685,7 +685,7 @@ func (ndb *nodeDB) deleteNodesFrom(fromVersion, latest int64) error {
 	defer itr.Close()
 
 	for ; itr.Valid(); itr.Next() {
-		if err := ndb.batch.Delete(itr.Key()); err != nil {
+		if err := ndb.batch.Delete(bytes.Clone(itr.Key())); err != nil {
 			return err
 		}
 	}
@@ -1347,7 +1347,7 @@ func (ndb *nodeDB) legacyNodes() ([]*Node, error) {
 	nodes := []*Node{}
 
 	err := ndb.traversePrefix(legacyNodeKeyFormat.Prefix(), func(key, value []byte) error {
-		node, err := MakeLegacyNode(key[1:], value)
+		node, err := MakeLegacyNode(bytes.Clone(key[1:]), value)
 		if err != nil {
 			return err
 		}

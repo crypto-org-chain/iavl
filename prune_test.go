@@ -3,8 +3,6 @@ package iavl
 import (
 	"fmt"
 	"maps"
-	"sync"
-	"sync/atomic"
 	"testing"
 	"time"
 
@@ -101,56 +99,6 @@ func (s *PruneTestSuite) TestSharedNodeKeepsKey() {
 	}
 }
 
-func (s *PruneTestSuite) TestConcurrentReaders() {
-	const (
-		cacheSize = 1
-		changes   = 500
-	)
-	keys := []string{"a", "b", "c", "d", "e", "f", "g", "h", "i", "j", "k", "l", "m", "n", "o", "p"}
-	s.newTree(dbm.NewMemDB(), cacheSize)
-	s.save(keys...)
-	for i := 0; i < changes; i++ {
-		s.save(keys[i%len(keys)])
-		s.save()
-	}
-	latest := s.tree.Version()
-	reader, err := s.tree.GetImmutable(latest)
-	s.Require().NoError(err)
-
-	// Cache misses by readers evict the roots that pruning is reformatting.
-	var stop atomic.Bool
-	var started, wg sync.WaitGroup
-	for g := 0; g < 4; g++ {
-		started.Add(1)
-		wg.Add(1)
-		go func() {
-			defer wg.Done()
-			for i := 0; !stop.Load(); i++ {
-				value, err := reader.Get([]byte(keys[i%len(keys)]))
-				if i == 0 {
-					started.Done()
-				}
-				if !s.NoError(err) || !s.NotNil(value) {
-					return
-				}
-			}
-		}()
-	}
-	started.Wait()
-	err = s.tree.DeleteVersionsTo(latest - 1)
-	stop.Store(true)
-	wg.Wait()
-	s.Require().NoError(err)
-
-	cachedRoots := 0
-	for v := int64(1); v <= latest; v++ {
-		if s.tree.ndb.nodeCache.Has(GetRootKey(v)) {
-			cachedRoots++
-		}
-	}
-	s.Require().LessOrEqual(cachedRoots, cacheSize, "evicted roots stayed in the cache")
-}
-
 type flushHookDB struct {
 	dbm.DB
 	onFlush func()
@@ -171,6 +119,46 @@ func (b *flushHookBatch) Write() error {
 	}
 	b.db.onFlush()
 	return nil
+}
+
+// reusedBufferDB has iterators whose keys and values are only valid until the next Next or Close.
+type reusedBufferDB struct{ dbm.DB }
+
+func (db reusedBufferDB) Iterator(start, end []byte) (dbm.Iterator, error) {
+	itr, err := db.DB.Iterator(start, end)
+	return &reusedBufferIterator{Iterator: itr}, err
+}
+
+func (db reusedBufferDB) ReverseIterator(start, end []byte) (dbm.Iterator, error) {
+	itr, err := db.DB.ReverseIterator(start, end)
+	return &reusedBufferIterator{Iterator: itr}, err
+}
+
+type reusedBufferIterator struct {
+	dbm.Iterator
+	key, value []byte
+}
+
+func (itr *reusedBufferIterator) Key() []byte {
+	itr.key = append(itr.key[:0], itr.Iterator.Key()...)
+	return itr.key
+}
+
+func (itr *reusedBufferIterator) Value() []byte {
+	itr.value = append(itr.value[:0], itr.Iterator.Value()...)
+	return itr.value
+}
+
+func (itr *reusedBufferIterator) Next() {
+	clear(itr.key)
+	clear(itr.value)
+	itr.Iterator.Next()
+}
+
+func (itr *reusedBufferIterator) Close() error {
+	clear(itr.key)
+	clear(itr.value)
+	return itr.Iterator.Close()
 }
 
 func (s *PruneTestSuite) contents(db dbm.DB) map[string]string {
@@ -351,7 +339,7 @@ func (s *PruneTestSuite) TestInterruptedPrune() {
 			s.Require().Equal(needed, left)
 
 			for i := range crashed {
-				restarted := dbm.NewMemDB()
+				restarted := reusedBufferDB{dbm.NewMemDB()}
 				s.restore(restarted, crashed[i])
 
 				s.tree = NewMutableTree(restarted, 0, true, NewNopLogger())

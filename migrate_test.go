@@ -392,7 +392,7 @@ func (s *LegacyRollbackTestSuite) TestInterruptedRollback() {
 
 			legacyRoots := len(versions)
 			for i := range stopped {
-				restarted := dbm.NewMemDB()
+				restarted := reusedBufferDB{dbm.NewMemDB()}
 				s.write(restarted, stopped[i])
 
 				tree := NewMutableTree(restarted, 0, false, NewNopLogger())

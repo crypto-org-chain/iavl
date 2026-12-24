@@ -549,6 +549,7 @@ func (tree *MutableTree) loadVersion(targetVersion int64) (int64, error) {
 
 // LoadVersionForOverwriting loads targetVersion and deletes every later version.
 // As in LoadVersion, a target of 0 or less means the latest version.
+// If it is interrupted, repeat it with the same positive target: the latest version left may be half deleted.
 func (tree *MutableTree) LoadVersionForOverwriting(targetVersion int64) error {
 	// Upgrading the fast storage here would read the latest version, which an interrupted rollback leaves half deleted.
 	latestVersion, err := tree.loadVersion(targetVersion)
