@@ -111,6 +111,11 @@ func (iter *UnsavedFastIterator) Domain() ([]byte, []byte) {
 
 // Valid implements dbm.Iterator.
 func (iter *UnsavedFastIterator) Valid() bool {
+	// The unsaved nodes alone would look like a complete iteration.
+	if iter.Error() != nil {
+		return false
+	}
+
 	if iter.start != nil && iter.end != nil {
 		if bytes.Compare(iter.end, iter.start) != 1 {
 			return false
@@ -225,5 +230,8 @@ func (iter *UnsavedFastIterator) Close() error {
 
 // Error implements dbm.Iterator
 func (iter *UnsavedFastIterator) Error() error {
-	return iter.err
+	if iter.err != nil {
+		return iter.err
+	}
+	return iter.fastIterator.Error()
 }

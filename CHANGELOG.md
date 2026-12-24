@@ -4,6 +4,7 @@
 
 ### Bug Fixes
 
+- [#10](https://github.com/crypto-org-chain/iavl/pull/10) Make pruning and rollback safe for readers and crashes, and report hidden read errors.
 - [#8](https://github.com/crypto-org-chain/iavl/pull/8) Stop `Node.clone` writing to the saved node.
 - [#7](https://github.com/crypto-org-chain/iavl/pull/7) Make `Version`, `Hash` and `GetVersioned` safe during `SaveVersion`.
 - [#1174](https://github.com/cosmos/iavl/pull/1174) Rebuild the fast index from the latest version when an older version is loaded.

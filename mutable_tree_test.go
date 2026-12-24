@@ -13,7 +13,6 @@ import (
 
 	"github.com/cosmos/iavl/fastnode"
 
-	"github.com/cosmos/iavl/internal/encoding"
 	iavlrand "github.com/cosmos/iavl/internal/rand"
 	"github.com/cosmos/iavl/mock"
 	"github.com/golang/mock/gomock"
@@ -835,7 +834,7 @@ func TestUpgradeStorageToFast_DbErrorEnableFastStorage_Failure(t *testing.T) {
 	iterMock := mock.NewMockIterator(ctrl)
 	dbMock.EXPECT().Iterator(gomock.Any(), gomock.Any()).Return(iterMock, nil)
 	iterMock.EXPECT().Error()
-	iterMock.EXPECT().Valid().Times(2)
+	iterMock.EXPECT().Valid()
 	iterMock.EXPECT().Close()
 
 	batchMock.EXPECT().Set(gomock.Any(), gomock.Any()).Return(expectedError).Times(1)
@@ -954,28 +953,13 @@ func TestFastStorageReUpgradeProtection_ForceUpgradeFirstTime_NoForceSecondTime_
 	batchMock.EXPECT().Write().Return(nil).Times(1)
 	batchMock.EXPECT().Close().Return(nil).Times(1)
 
-	// iterMock is used to mock the underlying db iterator behing fast iterator
-	// Here, we want to mock the behavior of deleting fast nodes from disk when
-	// force upgrade is detected.
+	// iterMock is the db iterator used to delete the fast nodes from disk when force upgrade is detected.
 	iterMock.EXPECT().Valid().Return(true).Times(1)
-	iterMock.EXPECT().Error().Return(nil).Times(1)
 	iterMock.EXPECT().Key().Return(fastKeyFormat.Key(fastNodeKeyToDelete)).Times(1)
-	// encode value
-	var buf bytes.Buffer
-	testValue := "test_value"
-	buf.Grow(encoding.EncodeVarintSize(int64(latestFastStorageVersionOnDisk)) + encoding.EncodeBytesSize([]byte(testValue)))
-	err := encoding.EncodeVarint(&buf, int64(latestFastStorageVersionOnDisk))
-	require.NoError(t, err)
-	err = encoding.EncodeBytes(&buf, []byte(testValue))
-	require.NoError(t, err)
-	iterMock.EXPECT().Value().Return(buf.Bytes()).Times(1) // this is encoded as version 1 with value "2"
-	iterMock.EXPECT().Valid().Return(true).Times(1)
-	// Call Next at the end of loop iteration
+	iterMock.EXPECT().Value().Return(nil).Times(1)
 	iterMock.EXPECT().Next().Return().Times(1)
+	iterMock.EXPECT().Valid().Return(false).Times(1)
 	iterMock.EXPECT().Error().Return(nil).Times(1)
-	iterMock.EXPECT().Valid().Return(false).Times(1)
-	// Call Valid after first iteraton
-	iterMock.EXPECT().Valid().Return(false).Times(1)
 	iterMock.EXPECT().Close().Return(nil).Times(1)
 
 	tree := NewMutableTree(dbMock, 0, false, NewNopLogger())
@@ -1188,6 +1172,8 @@ func TestUpgradeStorageToFast_Delete_Stale_Success(t *testing.T) {
 			err = b.Set(ndb.fastNodeKey([]byte(key)), buf.Bytes())
 			require.NoError(t, err)
 		}
+		// sorts before the stale nodes, which must be deleted all the same
+		require.NoError(t, b.Set(ndb.fastNodeKey([]byte(keyPrefix)), []byte{0xff}))
 		require.NoError(t, b.Write())
 	}
 	type fields struct {
@@ -1220,6 +1206,7 @@ func TestUpgradeStorageToFast_Delete_Stale_Success(t *testing.T) {
 				require.Equal(t, []byte(mirror[i][1]), iter.Value())
 				i++
 			}
+			require.NoError(t, iter.Error())
 			require.Equal(t, len(mirror), i)
 		})
 	}
@@ -1232,12 +1219,23 @@ func TestUpgradeStorageToFast_OlderVersionLoaded(t *testing.T) {
 	testCases := []struct {
 		name                     string
 		fastNodesSavedInVersion1 bool
+		interruptedUpgrade       bool
 		overwrite                bool
+		overwriteSkipsUpgrade    bool
 	}{
-		{"fast storage never enabled", false, false},
-		{"fast index left at version 1", true, false},
-		{"fast storage never enabled, overwriting", false, true},
-		{"fast index left at version 1, overwriting", true, true},
+		{name: "fast storage never enabled"},
+		{name: "fast index left at version 1", fastNodesSavedInVersion1: true},
+		{name: "fast storage never enabled, overwriting", overwrite: true},
+		{name: "fast storage never enabled, overwriting without upgrade", overwrite: true, overwriteSkipsUpgrade: true},
+		{name: "fast index left at version 1, overwriting", fastNodesSavedInVersion1: true, overwrite: true},
+		{
+			name:                     "upgrade from version 1 interrupted, overwriting",
+			fastNodesSavedInVersion1: true, interruptedUpgrade: true, overwrite: true,
+		},
+		{
+			name:                     "upgrade from version 1 interrupted, overwriting without upgrade",
+			fastNodesSavedInVersion1: true, interruptedUpgrade: true, overwrite: true, overwriteSkipsUpgrade: true,
+		},
 	}
 
 	for _, tc := range testCases {
@@ -1268,6 +1266,13 @@ func TestUpgradeStorageToFast_OlderVersionLoaded(t *testing.T) {
 				_, err = tree.Set([]byte("c"), []byte("2"))
 				require.NoError(t, err)
 			})
+
+			if tc.interruptedUpgrade {
+				upgrade := NewMutableTree(db, 0, false, NewNopLogger())
+				require.NoError(t, upgrade.ndb.DeleteFastNode([]byte("b")))
+				require.NoError(t, upgrade.ndb.SaveFastNodeNoCache(fastnode.NewNode([]byte("a"), []byte("2"), 2)))
+				require.NoError(t, upgrade.ndb.Commit())
+			}
 
 			requireContent := func(tree *ImmutableTree, wantFastIndex bool, want map[string]string) {
 				t.Helper()
@@ -1301,8 +1306,28 @@ func TestUpgradeStorageToFast_OlderVersionLoaded(t *testing.T) {
 
 			latestVersion, wantLatest := int64(2), version2
 			if tc.overwrite {
-				// Version 2 is deleted, which leaves version 1 as the latest.
-				require.NoError(t, tree.LoadVersionForOverwriting(1))
+				reader, err := tree.GetImmutable(2)
+				require.NoError(t, err)
+				exporter, err := reader.Export()
+				require.NoError(t, err)
+				labelBefore := tree.ndb.getStorageVersion()
+				require.ErrorContains(t, tree.LoadVersionForOverwriting(1), "active readers")
+				require.Equal(t, labelBefore, tree.ndb.getStorageVersion())
+				exporter.Close()
+
+				if tc.overwriteSkipsUpgrade {
+					skipping := NewMutableTree(db, 0, true, NewNopLogger())
+					require.NoError(t, skipping.LoadVersionForOverwriting(1))
+					require.Equal(t, tc.fastNodesSavedInVersion1, skipping.ndb.hasUpgradedToFastStorage())
+					requireContent(skipping.ImmutableTree, false, version1)
+
+					tree = NewMutableTree(db, 0, false, NewNopLogger())
+					_, err = tree.Load()
+					require.NoError(t, err)
+				} else {
+					// Version 2 is deleted, which leaves version 1 as the latest.
+					require.NoError(t, tree.LoadVersionForOverwriting(1))
+				}
 				latestVersion, wantLatest = 1, version1
 			} else {
 				_, err = tree.LoadVersion(1)
@@ -1328,6 +1353,26 @@ func TestUpgradeStorageToFast_OlderVersionLoaded(t *testing.T) {
 			require.Equal(t, version1["a"], string(value))
 		})
 	}
+}
+
+func TestUpgradeStorageToFast_LabeledVersionSavedAgain(t *testing.T) {
+	db := dbm.NewMemDB()
+	tree := NewMutableTree(db, 0, false, NewNopLogger())
+	saveKeys(t, tree, "1", "a")
+	saveKeys(t, tree, "2", "a")
+
+	// Without the fast storage upgrade, version 2 is replaced and the fast node still holds the old value.
+	tree = NewMutableTree(db, 0, true, NewNopLogger())
+	require.NoError(t, tree.LoadVersionForOverwriting(1))
+	saveKeys(t, tree, "new 2", "a")
+
+	tree = NewMutableTree(db, 0, false, NewNopLogger())
+	version, err := tree.Load()
+	require.NoError(t, err)
+	require.Equal(t, int64(2), version)
+	value, err := tree.Get([]byte("a"))
+	require.NoError(t, err)
+	require.Equal(t, "new 2", string(value))
 }
 
 func TestUpgradeStorageToFast_LatestVersionWithoutRoot(t *testing.T) {
@@ -1435,21 +1480,6 @@ func TestUpgradeStorageToFast_LatestVersionWithoutRoot(t *testing.T) {
 			require.Equal(t, "1", string(value))
 		})
 	}
-}
-
-var errFailedGet = errors.New("failed get")
-
-// getFailDB fails the Get of failKey.
-type getFailDB struct {
-	dbm.DB
-	failKey []byte
-}
-
-func (db *getFailDB) Get(key []byte) ([]byte, error) {
-	if db.failKey != nil && bytes.Equal(key, db.failKey) {
-		return nil, errFailedGet
-	}
-	return db.DB.Get(key)
 }
 
 func TestMutableTree_GetImmutableServesLastTwoSavedFromMemory(t *testing.T) {
@@ -1962,6 +1992,63 @@ func TestSavedVersionReadsDuringWrites(t *testing.T) {
 			require.NoError(t, <-readerErr)
 			require.GreaterOrEqual(t, versionsRead.Load(), int64(minVersionsRead), "reader saw too few versions to overlap the writes")
 			require.Positive(t, hashesChecked.Load(), "reader never compared Hash with a saved version")
+		})
+	}
+}
+
+func TestLoadVersionForOverwriting_DropsCachedFastNodes(t *testing.T) {
+	tree := NewMutableTree(reusedBufferDB{dbm.NewMemDB()}, 100, false, NewNopLogger())
+	saveKeys(t, tree, "old", "a")
+	saveKeys(t, tree, "rolled back", "a")
+
+	require.NoError(t, tree.LoadVersionForOverwriting(1))
+	saveKeys(t, tree, "b", "b") // reuses the version number of the cached fast node
+
+	value, err := tree.Get([]byte("a"))
+	require.NoError(t, err)
+	require.Equal(t, "old", string(value))
+}
+
+func TestLoadVersionForOverwriting_IteratorError(t *testing.T) {
+	for _, tc := range []struct {
+		name       string
+		failPrefix []byte
+		target     int64
+		versions   []int
+		content    map[string]string
+	}{
+		{"nodes", nodeKeyFormat.Prefix(), 4, []int{1, 2, 3, 4}, map[string]string{"a": "1", "b": "1"}},
+		{"fast nodes", fastKeyFormat.Key(), 4, []int{1, 2, 3, 4}, map[string]string{"a": "1", "b": "1"}},
+		{"legacy roots", legacyRootKeyFormat.Key(), 1, []int{1}, map[string]string{}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			memDB := dbm.NewMemDB()
+			for version := int64(1); version <= 3; version++ {
+				require.NoError(t, memDB.Set(legacyRootKeyFormat.Key(version), []byte{})) // an empty tree
+			}
+			db := &failingIteratorDB{DB: memDB}
+			tree := NewMutableTree(db, 0, false, NewNopLogger())
+			_, err := tree.Load()
+			require.NoError(t, err)
+			saveKeys(t, tree, "1", "a", "b")
+			saveKeys(t, tree, "2", "c", "d")
+
+			db.failPrefix = tc.failPrefix
+			require.ErrorIs(t, tree.LoadVersionForOverwriting(tc.target), errFailedIterator)
+
+			db.failPrefix = nil
+			tree = NewMutableTree(db, 0, false, NewNopLogger())
+			require.NoError(t, tree.LoadVersionForOverwriting(tc.target))
+
+			// Reopen: the retried tree caches its versions, so it can't show what is left on disk.
+			tree = NewMutableTree(db, 0, false, NewNopLogger())
+			version, err := tree.Load()
+			require.NoError(t, err)
+			require.Equal(t, tc.target, version)
+			require.Equal(t, tc.versions, tree.AvailableVersions())
+			content, err := iteratorContent(tree.Iterator(nil, nil, true))
+			require.NoError(t, err)
+			require.Equal(t, tc.content, content)
 		})
 	}
 }

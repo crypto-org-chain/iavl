@@ -321,6 +321,34 @@ func TestExporter_Close(t *testing.T) {
 	exporter.Close()
 }
 
+func TestExporter_MissingNode(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		wrap func(*Exporter) NodeExporter
+	}{
+		{"plain", func(e *Exporter) NodeExporter { return e }},
+		{"compress", func(e *Exporter) NodeExporter { return NewCompressExporter(e) }},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			tree := treeWithMissingNode(t)
+			inner, err := tree.Export()
+			require.NoError(t, err)
+			defer inner.Close()
+
+			exporter := tc.wrap(inner)
+			for err == nil {
+				_, err = exporter.Next()
+			}
+			require.ErrorIs(t, err, errValueMissing)
+			_, err = exporter.Next()
+			require.ErrorIs(t, err, errValueMissing)
+
+			inner.Close()
+			require.Zero(t, tree.ndb.versionReaders[tree.Version()])
+		})
+	}
+}
+
 func TestExporter_DeleteVersionErrors(t *testing.T) {
 	tree := NewMutableTree(dbm.NewMemDB(), 0, false, NewNopLogger())
 
